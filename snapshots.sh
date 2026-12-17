@@ -22,41 +22,33 @@ err()  { echo "${RED}  ERR  $*${RESET}"; }
 log()  { echo "  ...  $*"; }
 die()  { err "$*"; exit 1; }
 
-if [ "$(id -u)" -ne 0 ]; then
-    die "Must be run as root: sudo $0"
-fi
-
-log "Detecting system volume..."
-
-SYSTEM_ID=$(diskutil apfs list 2>/dev/null \
-    | awk '/APFS Volume Disk.*Role.*System/{
-        for(i=1;i<=NF;i++) if($i ~ /^disk[0-9]/) {print $i; exit}
-    }')
-if [ -z "$SYSTEM_ID" ]; then
-    SYSTEM_ID=$(diskutil list 2>/dev/null \
-        | awk '/APFS Volume [^-]/{id=$NF} /APFS Snapshot/{print id; exit}')
-fi
-
-[ -z "$SYSTEM_ID" ] && die "Could not find system volume"
-SYSTEM_DEV="/dev/$SYSTEM_ID"
-CONTAINER=$(echo "$SYSTEM_ID" | sed 's/s[0-9]*$//')
-SNAP_SLICE=$(diskutil list "$CONTAINER" 2>/dev/null | awk '/APFS Snapshot/{print $NF; exit}')
-
-log "  System volume: $SYSTEM_DEV"
-log "  Snapshot slice: ${SNAP_SLICE:-(not found)}"
+init_volume() {
+    local info snapshot
+    info=$(diskutil info -plist /) || die "Cannot read the running system volume."
+    SYSTEM_ID=$(printf '%s\n' "$info" | plutil -extract DeviceIdentifier raw -o - -) || die "Missing running volume identity."
+    SNAP_SLICE="$SYSTEM_ID"
+    snapshot=$(printf '%s\n' "$info" | plutil -extract APFSSnapshot raw -o - - 2>/dev/null) || snapshot=false
+    if [ "$snapshot" = true ]; then SYSTEM_ID="${SYSTEM_ID%s*}"; fi
+    [[ $SYSTEM_ID =~ ^disk[0-9]+s[0-9]+$ ]] || die "Invalid running APFS volume: $SYSTEM_ID"
+    SYSTEM_DEV="/dev/$SYSTEM_ID"
+    CURRENT_BOOT_UUID=$(printf '%s\n' "$info" | plutil -extract APFSSnapshotUUID raw -o - - 2>/dev/null) || CURRENT_BOOT_UUID=""
+    log "Running system volume: $SYSTEM_DEV"
+}
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SNAP_META="$SCRIPT_DIR/snapshot-metadata.tsv"
+# shellcheck source=apfs.sh
+source "$SCRIPT_DIR/apfs.sh" || exit 1
 
 get_snapshots() {
     local snap_data
-    snap_data=$(diskutil apfs listSnapshots "$SYSTEM_ID" 2>/dev/null)
-    if [ -z "$snap_data" ] || echo "$snap_data" | grep -q "Error"; then
-        if [ -n "$SNAP_SLICE" ]; then
-            snap_data=$(diskutil apfs listSnapshots "$SNAP_SLICE" 2>/dev/null)
-        fi
+    if snap_data=$(diskutil apfs listSnapshots "$SYSTEM_ID" 2>/dev/null); then
+        printf '%s\n' "$snap_data"
+    elif snap_data=$(diskutil apfs listSnapshots "$SNAP_SLICE" 2>/dev/null); then
+        printf '%s\n' "$snap_data"
+    else
+        return 1
     fi
-    echo "$snap_data"
 }
 
 parse_snapshots() {
@@ -69,7 +61,7 @@ parse_snapshots() {
     local _cur_uuid="" _cur_name="" _cur_xid="" _cur_size=""
     
     while IFS= read -r line; do
-        if [[ "$line" =~ ^\+--[[:space:]]([0-9A-F-]{36}) ]]; then
+        if [[ "$line" =~ ^\+--[[:space:]]([[:xdigit:]-]{36}) ]]; then
             if [ -n "$_cur_uuid" ]; then
                 SNAP_UUIDS+=("$_cur_uuid")
                 SNAP_NAMES+=("$_cur_name")
@@ -98,8 +90,16 @@ parse_snapshots() {
 }
 
 find_boot_snapshot() {
-    local snap_data="$1"
-    echo "$snap_data" | grep -B1 "Will root to" | grep -E "^\+--" | awk '{print $2}'
+    apfs_boot_snapshot_uuids "$1" "$CURRENT_BOOT_UUID"
+}
+
+assert_deletable() {
+    local data
+    data=$(get_snapshots) || { err "Cannot refresh snapshot list; refusing deletion."; return 1; }
+    if ! apfs_can_delete_snapshot "$1" "$data" "$CURRENT_BOOT_UUID"; then
+        err "Refusing absent/protected snapshot, or current-boot identity is unknown: $1"
+        return 1
+    fi
 }
 
 _meta_lookup() {
@@ -116,7 +116,7 @@ list_snapshots() {
     echo ""
     
     local snap_data
-    snap_data=$(get_snapshots)
+    snap_data=$(get_snapshots) || { err "Cannot read snapshots on $SYSTEM_DEV"; return 1; }
     
     if [ -z "$snap_data" ]; then
         warn "No snapshots found on $SYSTEM_DEV"
@@ -144,7 +144,7 @@ list_snapshots() {
         
         local type="" protected=""
         
-        if [ "$uuid" = "$boot_uuid" ]; then
+        if printf '%s\n' "$boot_uuid" | grep -iFx "$uuid" >/dev/null; then
             type="CURRENT BOOT"
             protected="${CYAN}[PROTECTED]${RESET}"
             boot_count=$((boot_count + 1))
@@ -191,22 +191,10 @@ list_snapshots() {
 delete_snapshot() {
     local uuid="$1"
     
-    if [ -z "$uuid" ]; then
-        die "Usage: $0 delete <uuid>"
-    fi
-    
-    local snap_data; snap_data=$(get_snapshots)
-    local boot_uuid; boot_uuid=$(find_boot_snapshot "$snap_data")
-    
-    if [ "$uuid" = "$boot_uuid" ]; then
-        err "Cannot delete the current boot snapshot!"
-        err ""
-        err "To remove, first boot into a different snapshot:"
-        err "  1. Run: ./restore.sh"
-        err "  2. Select a different snapshot"
-        err "  3. Reboot and try again"
-        exit 1
-    fi
+    apfs_valid_uuid "$uuid" || { err "Usage: $0 delete <snapshot-uuid>"; return 2; }
+    assert_deletable "$uuid" || return 1
+    local snap_data
+    snap_data=$(get_snapshots) || return 1
     
     local snap_name="(unknown)"
     parse_snapshots "$snap_data"
@@ -224,7 +212,7 @@ delete_snapshot() {
     echo "  Name: $snap_name"
     echo ""
     printf "  Confirm? [y/N]: "
-    read -r confirm < /dev/tty
+    read -r confirm < /dev/tty || return 1
     
     if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
         log "Cancelled"
@@ -234,20 +222,8 @@ delete_snapshot() {
     echo ""
     log "Deleting snapshot $uuid..."
     
-    # Mount the System volume if not mounted
-    local mount_point
-    mount_point=$(diskutil info "$SYSTEM_ID" 2>/dev/null | awk '/Mount Point:/{sub(/.*Mount Point:[[:space:]]*/, ""); print; exit}')
-    
-    if [ -z "$mount_point" ]; then
-        log "Mounting System volume..."
-        mount_point="/System/Volumes/Update/snapmnt"
-        mkdir -p "$mount_point" 2>/dev/null || true
-        if ! mount_apfs -o nobrowse "$SYSTEM_DEV" "$mount_point" 2>&1; then
-            err "Failed to mount System volume"
-            exit 1
-        fi
-    fi
-    
+    # Refresh protections after the prompt; next-boot selection may have changed.
+    assert_deletable "$uuid" || return 1
     if diskutil apfs deleteSnapshot "$SYSTEM_ID" -uuid "$uuid" 2>&1; then
         ok "Snapshot deleted: $uuid"
     else
@@ -257,14 +233,16 @@ delete_snapshot() {
 }
 
 delete_all_non_boot() {
-    local snap_data; snap_data=$(get_snapshots)
-    local boot_uuid; boot_uuid=$(find_boot_snapshot "$snap_data")
+    local snap_data; snap_data=$(get_snapshots) || return 1
+    local boot_uuid; boot_uuid=$(find_boot_snapshot "$snap_data") || {
+        err "Cannot identify current boot snapshot; refusing bulk deletion."; return 1;
+    }
     
     parse_snapshots "$snap_data"
     
     local to_delete=()
     for i in "${!SNAP_UUIDS[@]}"; do
-        if [ "${SNAP_UUIDS[$i]}" != "$boot_uuid" ]; then
+        if ! printf '%s\n' "$boot_uuid" | grep -iFx "${SNAP_UUIDS[$i]}" >/dev/null; then
             to_delete+=("${SNAP_UUIDS[$i]}")
         fi
     done
@@ -289,7 +267,7 @@ delete_all_non_boot() {
     
     echo ""
     printf "  This action cannot be undone. Confirm? [y/N]: "
-    read -r confirm < /dev/tty
+    read -r confirm < /dev/tty || return 1
     
     if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
         log "Cancelled"
@@ -298,25 +276,12 @@ delete_all_non_boot() {
     
     echo ""
     
-    # Mount the System volume if not mounted
-    local mount_point
-    mount_point=$(diskutil info "$SYSTEM_ID" 2>/dev/null | awk '/Mount Point:/{sub(/.*Mount Point:[[:space:]]*/, ""); print; exit}')
-    
-    if [ -z "$mount_point" ]; then
-        log "Mounting System volume..."
-        mount_point="/System/Volumes/Update/snapmnt"
-        mkdir -p "$mount_point" 2>/dev/null || true
-        if ! mount_apfs -o nobrowse "$SYSTEM_DEV" "$mount_point" 2>&1; then
-            err "Failed to mount System volume"
-            return 1
-        fi
-    fi
     
     local deleted=0 failed=0
     
     for uuid in "${to_delete[@]}"; do
         log "Deleting $uuid..."
-        if diskutil apfs deleteSnapshot "$SYSTEM_ID" -uuid "$uuid" 2>/dev/null; then
+        if assert_deletable "$uuid" && diskutil apfs deleteSnapshot "$SYSTEM_ID" -uuid "$uuid" 2>&1; then
             deleted=$((deleted + 1))
         else
             warn "Failed to delete: $uuid"
@@ -326,6 +291,7 @@ delete_all_non_boot() {
     
     echo ""
     ok "Deleted: $deleted  |  Failed: $failed"
+    [ "$failed" -eq 0 ]
 }
 
 interactive_delete() {
@@ -354,27 +320,22 @@ interactive_delete() {
     fi
 }
 
-case "${1:-}" in
-    list)
-        list_snapshots
-        ;;
-    delete)
-        delete_snapshot "${2:-}"
-        ;;
-    delete-all)
-        delete_all_non_boot
-        ;;
-    "")
-        interactive_delete
-        ;;
-    *)
-        err "Unknown command: $1"
-        echo ""
-        echo "Usage:"
-        echo "  $0              Interactive snapshot deletion"
-        echo "  $0 list         List all snapshots"
-        echo "  $0 delete <uuid> Delete specific snapshot"
-        echo "  $0 delete-all   Delete all non-boot snapshots"
-        exit 1
-        ;;
-esac
+main() {
+    set -uo pipefail
+    export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+    case "${1:-}" in
+        list|delete-all|"") [ $# -le 1 ] || die "Unexpected extra arguments." ;;
+        delete) [ $# -eq 2 ] && apfs_valid_uuid "$2" || die "Usage: $0 delete <snapshot-uuid>" ;;
+        *) die "Usage: $0 [list | delete <snapshot-uuid> | delete-all]" ;;
+    esac
+    [ "$EUID" -eq 0 ] || die "Must be run as root: sudo $0"
+    init_volume
+    case "${1:-}" in
+        list) list_snapshots ;;
+        delete) delete_snapshot "$2" ;;
+        delete-all) delete_all_non_boot ;;
+        "") interactive_delete ;;
+    esac
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi

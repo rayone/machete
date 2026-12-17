@@ -1,7 +1,7 @@
 #!/bin/bash
 # ==============================================================================
 # OPTIMIZATIONS — macOS 26.4 / Apple M5 Max
-# 118 individually confirmed system preferences and tuning settings.
+# Individually selectable preferences and tuning settings; preview before applying.
 #
 # USAGE:
 #   sudo ./optimizations.sh [OPTIONS]
@@ -14,6 +14,12 @@
 #   --skip   g1,k1     Skip these groups or individual keys (comma-separated)
 #   --item   k1,k2     Process only these individual keys (comma-separated)
 #   --backup           Snapshot all current values to a restore script before applying
+#   --memory-report    Read-only RAM, swap, pressure and GPU-ceiling diagnostics
+#   --llm-memory       Only adjust the GPU wired ceiling; no other optimizations
+#   --gpu-headroom-gib N  Leave N GiB outside that ceiling (default 6, minimum 4)
+#                      Runtime only; does not force paging or guarantee available RAM
+#   --minimal-desktop  Trim desktop overhead and diagnostic sampling/log persistence;
+#                      pairs with disable.sh --minimal-desktop for service removal
 #
 # CONFIRMATION (default — interactive without --yes or --dry-run):
 #   Each optimization is shown with its current value and new value.
@@ -39,6 +45,8 @@
 #   network      TCP tuning, sysctl, DNS flush
 #   updates      Apple SU, AirDrop, Handoff
 #   security     SMB guest, SSH, Remote Events, Gatekeeper, TCC, mDNS, ALF
+#   memory       GPU wired ceiling (explicit --group memory / --item selection only)
+#   diagnostics  Opt-in Tailspin sampling and unified-log storage controls
 #
 # DEPENDENCIES:
 #   - PlistBuddy (/usr/libexec/PlistBuddy) — used by Chrome managed policy functions
@@ -47,6 +55,7 @@
 # ==============================================================================
 
 set -uo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 
 # ==============================================================================
 # USER CONFIGURATION — edit these values before running
@@ -75,7 +84,7 @@ MACHETE_DOCK_APPS=(
 # Paths & arguments
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG="$SCRIPT_DIR/optimizations-$(date +%Y%m%d-%H%M%S).log"
+LOG="(read-only; no log created)"
 
 DRY_RUN=false
 YES_ALL=false
@@ -84,22 +93,100 @@ BACKUP_MODE=false
 GROUP_FILTER=""
 ITEM_FILTER=""
 SKIP_FILTER=""
+LLM_MEMORY=false
+MINIMAL_DESKTOP=false
+MEMORY_REPORT=false
+GPU_HEADROOM_GIB=6
+GPU_HEADROOM_SET=false
+GPU_APPLIED=0
+WARNINGS=0
+
+need_val() {
+    # need_val OPTION REMAINING_ARGC VALUE
+    local opt="$1" argc="$2" val="$3"
+    if [ "$argc" -lt 2 ]; then
+        echo "Option $opt requires a value" >&2; exit 2
+    fi
+    if [ -z "$val" ]; then
+        echo "Option $opt requires a non-empty value" >&2; exit 2
+    fi
+    case "$val" in
+        -*)      echo "Option $opt value must not begin with '-': $val" >&2; exit 2 ;;
+        ,*|*,)   echo "Option $opt value must not have a leading or trailing comma: $val" >&2; exit 2 ;;
+    esac
+    case "$val" in
+        *,,*)    echo "Option $opt value must not contain an empty element (',,'): $val" >&2; exit 2 ;;
+    esac
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)  DRY_RUN=true ;;
         --yes)      YES_ALL=true ;;
         --list)     LIST_ONLY=true ;;
-        --group)    GROUP_FILTER="$2"; shift ;;
-        --item)     ITEM_FILTER="$2"; shift ;;
-        --skip)              SKIP_FILTER="$2"; shift ;;
-        --backup)            BACKUP_MODE=true ;;
+        --group)    need_val "$1" "$#" "${2:-}"; GROUP_FILTER="$2"; shift ;;
+        --item)     need_val "$1" "$#" "${2:-}"; ITEM_FILTER="$2"; shift ;;
+        --skip)     need_val "$1" "$#" "${2:-}"; SKIP_FILTER="$2"; shift ;;
+        --backup)   BACKUP_MODE=true ;;
+        --memory-report) MEMORY_REPORT=true ;;
+        --llm-memory) LLM_MEMORY=true ;;
+        --minimal-desktop) MINIMAL_DESKTOP=true ;;
+        --gpu-headroom-gib) need_val "$1" "$#" "${2:-}"; GPU_HEADROOM_GIB="$2"; GPU_HEADROOM_SET=true; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
     shift
 done
+if [ "$BACKUP_MODE" = true ] && { [ "$DRY_RUN" = true ] || [ "$LIST_ONLY" = true ]; }; then
+    echo "--backup writes a snapshot; do not combine it with --dry-run or --list." >&2
+    exit 2
+fi
+if [ "$MINIMAL_DESKTOP" = true ]; then
+    if [ "$LLM_MEMORY" = true ] || [ "$MEMORY_REPORT" = true ] || [ "$GPU_HEADROOM_SET" = true ] || [ "$BACKUP_MODE" = true ] || [ -n "$GROUP_FILTER$ITEM_FILTER" ]; then
+        echo "--minimal-desktop cannot be combined with memory modes, --backup, --group or --item; use --skip for exceptions" >&2
+        exit 2
+    fi
+    ITEM_FILTER="window_animations,window_resize_time,scroll_animation,rubber_band,reduce_motion,reduce_transparency,desktop_tinting,menubar_blur,dock_launch_animation,dock_no_bounce,dock_expose_animation,dock_space_animation,dock_launchpad_animation,finder_animations,finder_preview_pane,finder_save_to_disk,finder_no_icloud,widgets_disable,wallpaper_black,login_reopen,state_restoration"
+    ITEM_FILTER="$ITEM_FILTER,tailspin_disable,unified_log_persistence"
+fi
 
-exec > >(tee -a "$LOG") 2>&1
+# shellcheck source=memory-tuning.sh
+source "$SCRIPT_DIR/memory-tuning.sh" || exit 1
+# shellcheck source=quiet-tuning.sh
+source "$SCRIPT_DIR/quiet-tuning.sh" || exit 1
+case "$GPU_HEADROOM_GIB" in
+    ''|*[!0-9]*|0*) echo "GPU headroom must be a decimal integer, at least 4 GiB" >&2; exit 2 ;;
+esac
+if [ "${#GPU_HEADROOM_GIB}" -gt 5 ] || [ "$GPU_HEADROOM_GIB" -lt 4 ] || [ "$GPU_HEADROOM_GIB" -gt 65536 ]; then
+    echo "GPU headroom must be between 4 and 65536 GiB; 4 GiB is not a safety guarantee" >&2; exit 2
+fi
+if [ "$MEMORY_REPORT" = true ]; then
+    if [ "$LLM_MEMORY" = true ] || [ "$BACKUP_MODE" = true ] || [ "$GPU_HEADROOM_SET" = true ] || [ -n "$GROUP_FILTER$ITEM_FILTER$SKIP_FILTER" ]; then
+        echo "--memory-report is standalone; it does not apply tuning" >&2; exit 2
+    fi
+    memory_report
+    exit $?
+fi
+if [ "$LLM_MEMORY" = true ]; then
+    if [ -n "$GROUP_FILTER$ITEM_FILTER$SKIP_FILTER" ] || [ "$BACKUP_MODE" = true ]; then
+        echo "--llm-memory cannot be combined with filters or --backup" >&2; exit 2
+    fi
+    ITEM_FILTER=iogpu_wired_limit
+fi
+if [ "$GPU_HEADROOM_SET" = true ]; then
+    case ",$ITEM_FILTER,$GROUP_FILTER," in
+        *,iogpu_wired_limit,*|*,memory,*) ;;
+        *) echo "--gpu-headroom-gib requires --llm-memory, --item iogpu_wired_limit or --group memory" >&2; exit 2 ;;
+    esac
+fi
+
+# Logging tee runs only on an actual apply (not --dry-run or --list).
+# --backup is a snapshot pass that writes its own restore script, not an apply.
+if [ "$DRY_RUN" = false ] && [ "$LIST_ONLY" = false ] && [ "$BACKUP_MODE" = false ]; then
+    [ "$EUID" -eq 0 ] || { echo "Apply requires root: sudo ./optimize.sh" >&2; exit 1; }
+    umask 077
+    LOG=$(mktemp /var/log/machete-optimize.XXXXXX) || exit 1
+    exec > >(tee -a "$LOG") 2>&1
+fi
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -107,7 +194,7 @@ exec > >(tee -a "$LOG") 2>&1
 ts()     { date '+%H:%M:%S'; }
 log()    { echo "  [$(ts)] $*"; }
 ok()     { echo "  [$(ts)] OK  $*"; }
-warn()   { echo "  [$(ts)] WARN $*"; }
+warn()   { WARNINGS=$((WARNINGS + 1)); echo "  [$(ts)] WARN $*"; }
 err()    { echo "  [$(ts)] ERR  $*"; }
 header() { echo ""; echo "======================================================================"; echo "  $*"; echo "======================================================================"; }
 sep()    { echo "  ──────────────────────────────────────────────────────────────────"; }
@@ -148,11 +235,52 @@ REAL_USER="${SUDO_USER:-}"
 [ -z "$REAL_USER" ] && REAL_USER=$(stat -f "%Su" /dev/console 2>/dev/null || true)
 { [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; } && REAL_USER=$(logname 2>/dev/null || true)
 { [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; } && REAL_USER="$USER"
-REAL_HOME=$(eval echo "~$REAL_USER")
-REAL_UID=$(id -u "$REAL_USER" 2>/dev/null || echo "$(id -u)")
+REAL_HOME=$(dscl . -read "/Users/$REAL_USER" NFSHomeDirectory 2>/dev/null)
+REAL_HOME="${REAL_HOME#NFSHomeDirectory: }"
+REAL_UID=$(id -u "$REAL_USER" 2>/dev/null || true)
+if [ -n "$REAL_HOME" ] && [ -d "$REAL_HOME" ]; then REAL_HOME=$(cd -P "$REAL_HOME" && pwd) || exit 1; fi
+
+# Validate the resolved user before any deletion or preference write.
+# Skipped for --dry-run / --list, which make no changes and need no sudo context.
+if [ "$DRY_RUN" = false ] && [ "$LIST_ONLY" = false ]; then
+    case "$REAL_USER" in
+        ""|root|loginwindow|_mbsetupuser)
+            err "Refusing to run: resolved user '$REAL_USER' is empty or a system account"
+            exit 1 ;;
+    esac
+    if ! [[ "$REAL_UID" =~ ^[0-9]+$ ]] || [ "$REAL_UID" -eq 0 ]; then
+        err "Refusing to run: could not resolve a non-root UID for '$REAL_USER'"
+        exit 1
+    fi
+    case "$REAL_HOME" in
+        /|/Users|/var|/private/var|/var/root|/private/var/root)
+            err "Refusing to run: resolved home '$REAL_HOME' is an unsafe directory"
+            exit 1 ;;
+        /*) ;;
+        *)  err "Refusing to run: resolved home '$REAL_HOME' is not an absolute path"
+            exit 1 ;;
+    esac
+    if [ ! -d "$REAL_HOME" ]; then
+        err "Refusing to run: resolved home '$REAL_HOME' is not an existing directory"
+        exit 1
+    fi
+fi
 
 # Write defaults as the real (non-root) user
-dfw() { sudo -u "$REAL_USER" defaults "$@"; }
+dfw() {
+    local rc op="${1:-}"
+    if [ "$EUID" -eq 0 ]; then
+        sudo -H -u "$REAL_USER" defaults "$@"
+    else
+        defaults "$@"
+    fi
+    rc=$?
+    [ "$op" = -currentHost ] && op="${2:-}"
+    if [ "$rc" -ne 0 ] && { [ "$op" = write ] || [ "$op" = import ]; }; then
+        warn "Preference mutation failed: $*"
+    fi
+    return "$rc"
+}
 
 # ---------------------------------------------------------------------------
 # OPTIMIZATION REGISTRY
@@ -179,9 +307,9 @@ OPTIM_LIST=(
     "natural_scroll|trackpad|Natural scroll OFF — restores traditional direction (wheel down = page down) matching every non-Apple scroll device and most muscle memory"
     # ── spotlight ───────────────────────────────────────────────────────────
     "spotlight_boot_volume|spotlight|Keep Spotlight indexing ON for the boot volume — required for Cmd+Space app search; without it Spotlight cannot find any installed apps"
-    "spotlight_external_volumes|spotlight|Disable Spotlight indexing on external and non-boot volumes — stops mds/mdworker from spinning up and consuming CPU whenever a drive is mounted"
+    "spotlight_external_volumes|spotlight|Keep Spotlight indexing ON for mounted external and non-boot volumes — file search on attached drives stays available; does not turn indexing off"
     "spotlight_exclusions|spotlight|Clear overly broad Spotlight ExclusionPaths — removes exclusions that can prevent legitimate app search results from appearing"
-    "spotlight_categories|spotlight|Restrict Spotlight to Apps, Calculator, and System Settings only — eliminates web search suggestions, contacts, mail, and documents from results, reducing index queries and RAM usage"
+    "spotlight_categories|spotlight|Keep local file and app search categories enabled — Applications, Calculator, System Settings, Documents, Directories, PDF, Source, and Images stay on; web search, Siri suggestions, contacts, mail, and media categories stay off"
     "spotlight_siri|spotlight|Disable Siri suggestions in Spotlight — stops Spotlight from sending each keypress to Apple servers for suggestion lookup, faster local-only results"
     "spotlight_pref_rules|spotlight|Remove stale Spotlight preference rules left by uninstalled apps — prevents mdworker from waking to evaluate rules for apps that no longer exist"
     # ── animations ──────────────────────────────────────────────────────────
@@ -189,9 +317,10 @@ OPTIM_LIST=(
     "window_resize_time|animations|Window resize duration → 0.001s (effectively instant, default 0.2s) — drag-to-resize and programmatic resize feel immediate with no rubber-band lag"
     "scroll_animation|animations|Disable smooth scroll momentum — scroll position snaps immediately to where you stop scrolling; eliminates the coasting animation that delays reaching your target"
     "rubber_band|animations|Disable rubber-band overscroll bounce — content stays at the edge instead of springing back; stops accidental over-scrolling triggering unnecessary redraws"
-    "reduce_motion|animations|Enable Reduce Motion — replaces parallax, space-switch swoosh fly, and zoom transitions with simple cross-fades; measurably reduces GPU load during workspace switching"
+    "reduce_motion|animations|Enable Reduce Motion; reduces desktop/space-switch motion effects (no measured memory-savings claim)"
+    "reduce_transparency|animations|Enable Reduce Transparency for solid Dock/menu/window surfaces; visual effects setting, not a RAM reservation"
     "desktop_tinting|animations|Disable wallpaper tinting of UI chrome — stops the OS sampling the wallpaper colour and blending it into window titlebars and menus; eliminates the per-frame recomposite that occurs when windows move over the desktop"
-    "menubar_blur|animations|Disable menu bar blur compositing — removes the real-time frosted-glass blur behind the menu bar, saving ~15-20% WindowServer GPU time on Apple Silicon"
+    "menubar_blur|animations|Set SLSMenuBarUseBlurredAppearance=false; OS-private menu-bar appearance preference, no fixed GPU/RAM savings claimed"
     # ── dock ────────────────────────────────────────────────────────────────
     "dock_autohide|dock|Auto-hide the Dock — reclaims the full screen height at all times; Dock slides in only when the cursor reaches the screen edge"
     "dock_autohide_delay|dock|Dock appear delay → 0 (default 0.5s) — Dock begins sliding in the instant the cursor hits the screen edge instead of waiting half a second"
@@ -222,7 +351,7 @@ OPTIM_LIST=(
     "finder_list_view_icon_size|finder|List view icon size 16px, text 13pt, relative dates ON — compact row height fits more items; 'Yesterday' and 'Today' are faster to scan than absolute dates"
     "finder_toolbar|finder|Show Finder toolbar — keeps Back/Forward, View switcher, and the search field visible; hiding it is a common accidental state that breaks navigation"
     "finder_sidebar|finder|Show Finder sidebar with Devices and Places expanded — sidebar bookmarks are the fastest way to navigate; Tags section collapsed as it adds clutter without benefit for most workflows"
-    "finder_preview_pane|finder|Show Quick Look preview pane on the right — file contents (images, PDFs, text) are visible without opening the file; saves an open/close cycle when triaging files"
+    "finder_preview_pane|finder|Finder preview pane: show normally; hide in --minimal-desktop to avoid automatic file previews"
     "finder_tab_bar|finder|Show tab bar in Finder windows — enables Cmd+T to open new tabs in the same window; keeps navigation contained to one window instead of spawning multiple"
     "finder_quicklook_text|finder|Enable text selection in Quick Look — you can copy text from a file preview without fully opening it in an editor"
     "finder_desktop_icons|finder|Show drives and removable media on desktop — mounted external drives, USB sticks, and network shares appear on the desktop for quick access and unmounting"
@@ -237,11 +366,11 @@ OPTIM_LIST=(
     # ── ui ──────────────────────────────────────────────────────────────────
     "green_button_maximize|ui|Green button → maximize (fill screen) instead of full-screen — avoids creating a new Space and the Space-switch animation; window fills the display without entering full-screen mode"
     "maximize_shortcut|ui|Add Ctrl+Cmd+M global shortcut to maximize any window — triggers the green button action from the keyboard without reaching for the mouse"
-    "widgets_disable|ui|Disable all desktop and Notification Centre widgets — clears ~500 MB RAM used by widget processes; widgets wake periodically to refresh data even when not visible"
+    "widgets_disable|ui|Clear configured Notification Center widget instances and allow-list; reconfigure widgets or restore the preference backup to recover layout"
     "screenshots|ui|Ensure screenshot shortcuts are registered — confirms Cmd+Shift+3 (full screen), Cmd+Shift+4 (region), and Cmd+Shift+5 (options) are active in AppleSymbolicHotKeys"
     "spotlight_shortcut|ui|Ensure Cmd+Space is registered as the Spotlight/app-launcher shortcut — confirms hotkey 60 is active; can be silently lost when other apps register the same combination"
     "controlcenter_cleanup|ui|Remove orphaned Control Centre status items (Siri, AirDrop, TimeMachine, Weather) — stale menu-bar entries left by disabled features that still occupy menu-bar space and trigger background processes"
-    "wallpaper_black|ui|Set solid black wallpaper — eliminates WallpaperAerialsExtension (~131 MB RAM) used for dynamic/aerial wallpapers; a static colour requires zero GPU compositing work"
+    "wallpaper_black|ui|Select the built-in static black image instead of dynamic/aerial wallpaper; requires GUI automation permission, no fixed memory savings claimed"
     "crash_reporter|ui|Suppress CrashReporter dialog — default behaviour pops a blocking 'application quit unexpectedly' dialog for every crash that must be dismissed before work can continue; setting DialogType=none suppresses the popup while crash reports still write to ~/Library/Logs/DiagnosticReports"
     "timezone|ui|Set system timezone to MACHETE_TIMEZONE — ensures logs, file timestamps, and scheduled tasks use the correct local time (edit MACHETE_TIMEZONE at the top of this file)"
     "clock_24hr|ui|Force 24-hour time system-wide — overrides locale; 13:45 instead of 1:45 PM eliminates AM/PM ambiguity in logs, terminals, and all system dialogs"
@@ -274,19 +403,21 @@ OPTIM_LIST=(
     "tcp_send_recv_space|network|TCP send/receive window → 1 MB per connection (default 128 KB) — larger window means more data can be in transit before waiting for acknowledgement; most impactful on high-latency or high-bandwidth connections"
     "tcp_somaxconn|network|Listen backlog → 2048 connections (default 128) — the kernel queues up to 2048 incoming connections before refusing new ones; relevant when running local dev servers (webpack, vite, http-server) under burst browser load"
     "sysctl_perf|network|Kernel vnode cache → 750 000 entries (default ~263 000) — each open file or directory requires a vnode; raising the limit prevents 'too many open files' errors in large monorepos and stops the kernel from evicting hot cache entries under load"
-    "iogpu_wired_limit|network|GPU wired memory cap → installed RAM − 6 GB — iogpu.wired_limit_mb tells the Metal driver the maximum it may wire for GPU use; leaving 6 GB headroom guarantees the kernel always has breathing room for CPU workloads and page tables even when a GPU-heavy app tries to claim all unified memory"
-    "sysctl_persist|network|Write all sysctl tuning values to /etc/sysctl.conf — makes the tcp_socket_buffer, tcp_send_recv_space, tcp_somaxconn, sysctl_perf, and iogpu_wired_limit changes survive reboots; without this file all sysctl changes revert on next boot"
+    "iogpu_wired_limit|memory|Opt-in runtime GPU wired ceiling: RAM minus configurable headroom (default 6 GiB, minimum 4); does not free RAM, force paging, or guarantee login responsiveness; 0 restores the driver-selected default"
+    "sysctl_persist|network|Write CPU/network settings to /etc/sysctl.conf; deliberately excludes the GPU ceiling so a bad experiment is not newly persisted at boot; boot-time support varies by macOS release"
     "dns_flush|network|Flush DNS resolver cache — clears stale DNS entries immediately after hosts_telemetry edits /etc/hosts; also useful after changing DNS servers or debugging resolution failures"
+    "tailspin_disable|diagnostics|Disable Tailspin performance sampling; explicit default/recovery action enables collection, not prior state"
+    "unified_log_persistence|diagnostics|Turn off unified-log persistence; reduces forensic history, not all OS writes; default action restores persist:default"
     # ── updates ─────────────────────────────────────────────────────────────
     "apple_autoupdate|updates|Disable Apple Software Update auto-check, auto-download, and auto-install — stops background update daemons from waking, downloading large OS packages, and installing without explicit consent; manual updates via System Settings still work"
     "airdrop|updates|Disable AirDrop — stops the discoveryd/mDNS advertising that makes the machine visible to nearby Apple devices; eliminates the background Bluetooth and Wi-Fi scanning AirDrop requires to remain discoverable"
     "handoff_continuity|updates|Disable Handoff and Continuity — stops activity advertising to nearby Apple devices (iPhone, iPad, other Macs); eliminates the Bluetooth LE broadcasts and iCloud polling Handoff uses to surface cross-device suggestions"
     # ── security ────────────────────────────────────────────────────────────
     "smb_guest|security|Disable SMB guest access — prevents unauthenticated connections to any shared folders; any SMB client must supply valid credentials"
-    "ssh_server|security|Disable inbound SSH server (sshd) — Remote Login is off so no process listens on port 22; outbound ssh connections you initiate are unaffected"
+    "ssh_server|security|Leave inbound SSH (Remote Login) unchanged — tuning never turns sshd off; reports whether Remote Login is currently On or Off"
     "remote_apple_events|security|Disable Remote Apple Events — closes the OSAScriptingDefinition port that allows remote machines to run AppleScript on this Mac; rarely needed and a legacy attack surface"
-    "gatekeeper|security|Disable Gatekeeper code-signing checks — allows unsigned and ad-hoc signed binaries to run without Quarantine prompts; intended for dev machines that regularly build and run local unsigned tools"
-    "mdns_multicast|security|Suppress mDNS multicast advertising — the machine stops responding to .local name resolution requests from other devices on the LAN; reduces network fingerprinting and lateral discovery"
+    "gatekeeper|security|Leave Gatekeeper assessments enabled — never disables code-signing checks; re-enables them if they were turned off"
+    "mdns_multicast|security|Leave mDNS advertisements enabled for remote .local discovery — never sets NoMulticastAdvertisements; clears that key if a previous run suppressed multicast"
     "hosts_telemetry|security|Block 11 Apple telemetry hostnames in /etc/hosts via 0.0.0.0 — metrics.icloud.com, xp.apple.com, and similar domains are null-routed at the resolver; stops telemetry at the DNS layer with no firewall required"
     "alf_firewall|security|Enable Application Layer Firewall with stealth mode — blocks unsolicited inbound connections to all apps; stealth mode drops ICMP ping requests so the machine does not respond to network probes"
 )
@@ -296,6 +427,30 @@ TOTAL_ITEMS=${#OPTIM_LIST[@]}
 # ---------------------------------------------------------------------------
 # Build work list (filter by --group / --item / --skip)
 # ---------------------------------------------------------------------------
+# Reject misspelled exceptions before any item can be applied.
+validate_filters() {
+    local entry key group name allowed keys=, groups=, option list
+    local -a names
+    for entry in "${OPTIM_LIST[@]}"; do
+        IFS='|' read -r key group _ <<< "$entry"
+        keys="$keys$key,"
+        groups="$groups$group,"
+    done
+    for option in item group skip; do
+        case "$option" in
+            item) list=$ITEM_FILTER; allowed=$keys ;;
+            group) list=$GROUP_FILTER; allowed=$groups ;;
+            skip) list=$SKIP_FILTER; allowed=$keys$groups ;;
+        esac
+        [ -n "$list" ] || continue
+        [[ $list != *[!a-zA-Z0-9_,]* ]] || { err "Invalid --$option list: $list"; return 2; }
+        IFS=, read -r -a names <<< "$list"
+        for name in "${names[@]}"; do
+            [[ $allowed == *",$name,"* ]] || { err "Unknown --$option name: $name"; return 2; }
+        done
+    done
+}
+
 build_work_list() {
     WORK_LIST=()
     local idx=0
@@ -305,6 +460,16 @@ build_work_list() {
         key=$(echo "$entry"  | cut -d'|' -f1)
         group=$(echo "$entry" | cut -d'|' -f2)
         desc=$(echo "$entry"  | cut -d'|' -f3)
+
+        # A global --yes must not silently raise the GPU ceiling.
+        if [ "$key" = iogpu_wired_limit ]; then
+            case ",$ITEM_FILTER,$GROUP_FILTER," in
+                *,iogpu_wired_limit,*|*,memory,*) ;;
+                *) if [ "$LIST_ONLY" = false ] || [ -n "$GROUP_FILTER$ITEM_FILTER$SKIP_FILTER" ]; then continue; fi ;;
+            esac
+        fi
+        if [ "$group" = diagnostics ] && [ "$MINIMAL_DESKTOP" = false ] &&
+            [ -z "$ITEM_FILTER$GROUP_FILTER" ] && [ "$LIST_ONLY" = false ]; then continue; fi
 
         # --item filter
         if [ -n "$ITEM_FILTER" ]; then
@@ -329,15 +494,14 @@ build_work_list() {
 # ---------------------------------------------------------------------------
 # --list
 # ---------------------------------------------------------------------------
+validate_filters || exit 2
+build_work_list
 if [ "$LIST_ONLY" = true ]; then
-    header "OPTIMIZATIONS — $TOTAL_ITEMS items across 11 groups"
+    header "OPTIMIZATIONS — ${#WORK_LIST[@]} selected of $TOTAL_ITEMS items"
     current_group=""
     idx=0
-    for entry in "${OPTIM_LIST[@]}"; do
-        idx=$((idx + 1))
-        key=$(echo "$entry"   | cut -d'|' -f1)
-        group=$(echo "$entry" | cut -d'|' -f2)
-        desc=$(echo "$entry"  | cut -d'|' -f3)
+    for entry in "${WORK_LIST[@]}"; do
+        IFS='|' read -r idx key group desc <<< "$entry"
         if [ "$group" != "$current_group" ]; then
             echo ""
             echo "  ── $group ──"
@@ -346,7 +510,7 @@ if [ "$LIST_ONLY" = true ]; then
         printf "  %3d  %-35s %s\n" "$idx" "$key" "$desc"
     done
     echo ""
-    echo "  Total: $TOTAL_ITEMS  |  Usage: sudo ./optimizations.sh --yes --group <group>"
+    echo "  Selected: ${#WORK_LIST[@]}  |  Usage: sudo ./optimize.sh --yes --group <group>"
     exit 0
 fi
 
@@ -355,8 +519,11 @@ log "Log:     $LOG"
 log "Dry run: $DRY_RUN"
 log "Yes all: $YES_ALL"
 log "User:    $REAL_USER (home: $REAL_HOME)"
+if [ "$MINIMAL_DESKTOP" = true ]; then
+    log "Minimal desktop and diagnostic collection reduction; no cache enlargement, indexing rebuild, GPU, power, identity, security or update changes."
+    log "Run this before disable.sh --minimal-desktop so wallpaper automation is still available."
+fi
 
-build_work_list
 log "Items to process: ${#WORK_LIST[@]} of $TOTAL_ITEMS"
 
 # ---------------------------------------------------------------------------
@@ -430,7 +597,9 @@ _run_item() {
     fi
 
     confirm_item "$num" "$key" "$desc" "$current" "$default" "$optimized"
-    return $?
+    local decision=$?
+    [ "$decision" -ne 1 ] || ITEM_SKIPPED=true
+    return "$decision"
 }
 
 # ── INPUT ──────────────────────────────────────────────────────────────────
@@ -769,22 +938,29 @@ apply_spotlight_boot_volume() {
 
 apply_spotlight_external_volumes() {
     local num="$1" desc="$2"
-    local current default="enabled on external volumes" optimized="disabled on external volumes"
+    local current default="enabled on external volumes" optimized="enabled on external volumes"
     current=$(mdutil -s 2>/dev/null | grep -v "^/$" | head -3 | tr '\n' ' ' || echo "(scanning)")
     _run_item "$num" "spotlight_external_volumes" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
     SPOTLIGHT_CHANGED=true
-    local count=0
+    local count=0 failed=0
     while IFS= read -r vol; do
-        case "$vol" in /System/Volumes/*) continue ;; esac
-        if [ "$_rc" -eq 2 ]; then
-            sudo mdutil -i on "$vol" 2>/dev/null && count=$((count+1)) || true
+        [ -z "$vol" ] && continue
+        case "$vol" in
+            /|/System/Volumes/*) continue ;;
+        esac
+        if sudo mdutil -i on "$vol" >/dev/null 2>&1; then
+            count=$((count+1))
         else
-            sudo mdutil -i off "$vol" 2>/dev/null && count=$((count+1)) || true
+            failed=$((failed+1))
+            warn "Could not enable Spotlight indexing on $vol"
         fi
     done < <(mount | grep -E "apfs|hfs" | awk '{print $3}' | grep -v "^/$")
-    [ "$_rc" -eq 2 ] && ok "Spotlight re-enabled on $count non-boot volume(s)" \
-                      || ok "Spotlight disabled on $count non-boot volume(s)"
+    if [ "$failed" -gt 0 ]; then
+        warn "Spotlight left enabled on $count non-boot volume(s); $failed volume(s) failed"
+    else
+        ok "Spotlight indexing kept enabled on $count non-boot volume(s)"
+    fi
 }
 
 apply_spotlight_exclusions() {
@@ -800,7 +976,7 @@ apply_spotlight_exclusions() {
 
 apply_spotlight_categories() {
     local num="$1" desc="$2"
-    local current default="all 20 categories enabled" optimized="Apps + Calculator + Settings only"
+    local current default="all categories enabled" optimized="local file/app search on; web/mail/contacts off"
     current=$(dfw read com.apple.Spotlight orderedItems 2>/dev/null | grep 'name = ' | tr -d ' "' | head -5 | tr '\n' ',' || echo "(not set)")
     _run_item "$num" "spotlight_categories" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
@@ -813,6 +989,11 @@ apply_spotlight_categories() {
             '{ enabled = 1; name = APPLICATIONS; }' \
             '{ enabled = 1; name = "MENU_EXPRESSION"; }' \
             '{ enabled = 1; name = "SYSTEM_PREFS"; }' \
+            '{ enabled = 1; name = DOCUMENTS; }' \
+            '{ enabled = 1; name = DIRECTORIES; }' \
+            '{ enabled = 1; name = PDF; }' \
+            '{ enabled = 1; name = SOURCE; }' \
+            '{ enabled = 1; name = IMAGES; }' \
             '{ enabled = 0; name = "MENU_WEBSEARCH"; }' \
             '{ enabled = 0; name = "MENU_SPOTLIGHT_SUGGESTIONS"; }' \
             '{ enabled = 0; name = BOOKMARKS; }' \
@@ -820,18 +1001,14 @@ apply_spotlight_categories() {
             '{ enabled = 0; name = MOVIES; }' \
             '{ enabled = 0; name = FONTS; }' \
             '{ enabled = 0; name = MESSAGES; }' \
-            '{ enabled = 0; name = IMAGES; }' \
-            '{ enabled = 0; name = DOCUMENTS; }' \
-            '{ enabled = 0; name = DIRECTORIES; }' \
             '{ enabled = 0; name = PRESENTATIONS; }' \
             '{ enabled = 0; name = SPREADSHEETS; }' \
-            '{ enabled = 0; name = PDF; }' \
             '{ enabled = 0; name = CONTACT; }' \
             '{ enabled = 0; name = "EVENT_TODO"; }' \
             '{ enabled = 0; name = "MENU_OTHER"; }' \
             '{ enabled = 0; name = "MENU_DEFINITION"; }' \
-            '{ enabled = 0; name = SOURCE; }'
-        ok "Spotlight categories set to Apps + Calculator + Settings"
+            || { warn "Failed to write Spotlight orderedItems"; return 0; }
+        ok "Spotlight local file/app categories enabled (documents, directories, PDF, source, images); web/mail/contacts off"
     fi
     launchctl kickstart -k "gui/$REAL_UID/com.apple.Spotlight" 2>/dev/null || \
         killall Spotlight 2>/dev/null || true
@@ -973,6 +1150,26 @@ apply_menubar_blur() {
     else
         dfw write NSGlobalDomain SLSMenuBarUseBlurredAppearance -bool false
         ok "SLSMenuBarUseBlurredAppearance = false"
+    fi
+}
+
+apply_reduce_transparency() {
+    local num="$1" desc="$2" current rc value
+    current=$(dfw read com.apple.universalaccess reduceTransparency 2>/dev/null || echo "(not set)")
+    _run_item "$num" "reduce_transparency" "$desc" "$current" "false (transparent)" "true (solid)"
+    rc=$?
+    [ "$rc" -eq 1 ] && return 0
+    [ "$DRY_RUN" = true ] && return 0
+    value=true
+    [ "$rc" -ne 2 ] || value=false
+    dfw write com.apple.universalaccess reduceTransparency -bool "$value" || return 1
+    current=$(dfw read com.apple.universalaccess reduceTransparency 2>/dev/null) || {
+        warn "Cannot confirm Reduce Transparency"; return 1;
+    }
+    if { [ "$value" = true ] && [ "$current" = 1 ]; } || { [ "$value" = false ] && [ "$current" = 0 ]; }; then
+        ok "reduceTransparency = $value; UI effect requires session acceptance"
+    else
+        warn "Reduce Transparency read-back mismatch: $current"; return 1
     fi
 }
 
@@ -1454,6 +1651,8 @@ apply_finder_sidebar() {
 apply_finder_preview_pane() {
     local num="$1" desc="$2"
     local current default="false (hidden)" optimized="true (shown)"
+    local show=true
+    if [ "$MINIMAL_DESKTOP" = true ]; then show=false; optimized="false (hidden; no automatic previews)"; fi
     current=$(dfw read com.apple.finder ShowPreviewPane 2>/dev/null || echo "(not set)")
     _run_item "$num" "finder_preview_pane" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
@@ -1461,8 +1660,8 @@ apply_finder_preview_pane() {
         dfw write com.apple.finder ShowPreviewPane -bool false
         ok "ShowPreviewPane reset to macOS default (false)"
     else
-        dfw write com.apple.finder ShowPreviewPane -bool true
-        ok "Finder preview pane enabled"
+        dfw write com.apple.finder ShowPreviewPane -bool "$show"
+        ok "Finder preview pane shown = $show"
     fi
 }
 
@@ -1484,19 +1683,19 @@ apply_finder_tab_bar() {
 apply_finder_terminal_service() {
     local num="$1" desc="$2"
     local current default="0 Terminal services registered" optimized="New Terminal at Folder + Tab enabled"
-    current=$(sudo -u "$REAL_USER" defaults read pbs NSServicesStatus 2>/dev/null | grep -c "com.apple.Terminal" || echo "0")
+    current=$(sudo -H -u "$REAL_USER" defaults read pbs NSServicesStatus 2>/dev/null | grep -c "com.apple.Terminal" || echo "0")
     current="${current} Terminal services registered"
     _run_item "$num" "finder_terminal_service" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
     if [ "$_rc" -eq 2 ]; then
-        sudo -u "$REAL_USER" defaults delete pbs NSServicesStatus 2>/dev/null || true
+        sudo -H -u "$REAL_USER" defaults delete pbs NSServicesStatus 2>/dev/null || true
         /System/Library/CoreServices/pbs -flush 2>/dev/null || killall pbs 2>/dev/null || true
         ok "Terminal services removed from pbs"
     else
-        sudo -u "$REAL_USER" defaults write pbs NSServicesStatus -dict-add \
+        sudo -H -u "$REAL_USER" defaults write pbs NSServicesStatus -dict-add \
             "com.apple.Terminal - New Terminal at Folder - newTerminalAtFolder" \
             '{ "enabled_context_menu" = 1; "enabled_services_menu" = 1; "presentation_modes" = { ContextMenu = 1; ServicesMenu = 1; }; }'
-        sudo -u "$REAL_USER" defaults write pbs NSServicesStatus -dict-add \
+        sudo -H -u "$REAL_USER" defaults write pbs NSServicesStatus -dict-add \
             "com.apple.Terminal - New Terminal Tab at Folder - newTerminalTabAtFolder" \
             '{ "enabled_context_menu" = 1; "enabled_services_menu" = 1; "presentation_modes" = { ContextMenu = 1; ServicesMenu = 1; }; }'
         /System/Library/CoreServices/pbs -flush 2>/dev/null || killall pbs 2>/dev/null || true
@@ -1664,9 +1863,12 @@ apply_maximize_shortcut() {
 
 apply_widgets_disable() {
     local num="$1" desc="$2"
-    local instance_count
-    instance_count=$(dfw read com.apple.notificationcenterui widgets 2>/dev/null | grep -c 'bplist' || echo "0")
-    local current="${instance_count} active widget instance(s)" default="(system default widgets)" optimized="all widgets disabled"
+    local current default="(system default widgets)" optimized="all widgets disabled"
+    if dfw read com.apple.notificationcenterui widgets >/dev/null 2>&1; then
+        current="stored widget configuration (not a live process count)"
+    else
+        current="widget configuration absent or unreadable"
+    fi
     _run_item "$num" "widgets_disable" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
     if [ "$_rc" -eq 2 ]; then
@@ -1733,7 +1935,10 @@ apply_wallpaper_black() {
     local num="$1" desc="$2"
     local BLACK="/System/Library/Desktop Pictures/Solid Colors/Black.png"
     local current default="(macOS default wallpaper)" optimized="solid black"
-    current=$(sudo -u "$REAL_USER" osascript -e 'tell application "System Events" to get picture of desktop 1' 2>/dev/null || echo "(unknown)")
+    current="(not queried in dry-run; avoids launching System Events)"
+    if [ "$DRY_RUN" = false ]; then
+        current=$(sudo -H -u "$REAL_USER" osascript -e 'tell application "System Events" to get picture of desktop 1' 2>/dev/null || echo "(unknown)")
+    fi
     _run_item "$num" "wallpaper_black" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
     if [ "$_rc" -eq 2 ]; then
@@ -2349,21 +2554,20 @@ apply_sysctl_perf() {
 }
 
 apply_iogpu_wired_limit() {
-    local num="$1" desc="$2"
-    local _mem_mb _optimized_mb
-    _mem_mb=$(( $(sysctl -n hw.memsize) / 1024 / 1024 ))
-    _optimized_mb=$(( _mem_mb - 6144 ))
-    local current default="0 (fully dynamic, no cap)" optimized="${_optimized_mb} MB (RAM − 6 GB)"
-    current=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo "?")
-    _run_item "$num" "iogpu_wired_limit" "$desc" "$current" "$default" "$optimized"
-    local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
-    if [ "$_rc" -eq 2 ]; then
-        sudo sysctl -w iogpu.wired_limit_mb=0
-        ok "iogpu.wired_limit_mb = 0 (fully dynamic)"
-    else
-        sudo sysctl -w iogpu.wired_limit_mb="${_optimized_mb}"
-        ok "iogpu.wired_limit_mb = ${_optimized_mb} MB (${_mem_mb} MB RAM − 6144 MB)"
-    fi
+    local num="$1" desc="$2" bytes target current rc
+    [ "$(uname -m)" = arm64 ] || { warn "GPU tuning requires Apple Silicon"; return 1; }
+    bytes=$(sysctl -n hw.memsize 2>/dev/null) || { warn "Cannot read installed RAM"; return 1; }
+    target=$(memory_gpu_target_mb "$bytes" "$GPU_HEADROOM_GIB") || {
+        warn "Invalid RAM/headroom budget; no GPU change"; return 1;
+    }
+    current=$(memory_read_gpu_limit) || { warn "GPU wired-limit interface unavailable; no change"; return 1; }
+    log "Runtime-only GPU ceiling; $GPU_HEADROOM_GIB GiB nominal headroom is not reserved OS memory"
+    _run_item "$num" "iogpu_wired_limit" "$desc" "$current" "0 (driver-selected default)" "$target MiB"
+    rc=$?
+    [ "$rc" -eq 1 ] && return 0
+    [ "$DRY_RUN" = true ] && return 0
+    [ "$rc" -eq 2 ] && target=0
+    memory_set_gpu_limit "$target"
 }
 
 apply_sysctl_persist() {
@@ -2376,10 +2580,7 @@ apply_sysctl_persist() {
         sudo rm -f /etc/sysctl.conf
         ok "/etc/sysctl.conf removed (macOS default: absent)"
     else
-        # iogpu.wired_limit_mb is RAM-dependent so must be computed at write-time
-        local _mem_mb _iogpu_limit
-        _mem_mb=$(( $(sysctl -n hw.memsize) / 1024 / 1024 ))
-        _iogpu_limit=$(( _mem_mb - 6144 ))
+        # GPU budgets are session experiments, never persisted here.
         sudo tee /etc/sysctl.conf > /dev/null << SCTLEOF
 # sysctl.conf — managed by optimizations.sh
 # Rollback: delete this file and reboot
@@ -2395,9 +2596,8 @@ kern.ipc.somaxconn=2048
 net.inet.tcp.mssdflt=1440
 net.inet.tcp.blackhole=2
 kern.maxvnodes=750000
-iogpu.wired_limit_mb=${_iogpu_limit}
 SCTLEOF
-        ok "/etc/sysctl.conf written (iogpu.wired_limit_mb=${_iogpu_limit})"
+        ok "/etc/sysctl.conf written (CPU/network only; GPU ceiling excluded)"
     fi
 }
 
@@ -2485,19 +2685,12 @@ apply_smb_guest() {
 
 apply_ssh_server() {
     local num="$1" desc="$2"
-    local current default="Off" optimized="Off"
+    local current default="unchanged" optimized="unchanged (never disabled)"
     current=$(sudo systemsetup -getremotelogin 2>/dev/null | awk '{print $NF}' || echo "?")
     _run_item "$num" "ssh_server" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
-    local _ssh_err
-    if [ "$_rc" -eq 2 ]; then
-        # macOS default is Off — same as optimized; re-enable if user wants
-        _ssh_err=$(echo "yes" | sudo systemsetup -setremotelogin on 2>&1)
-        [ $? -eq 0 ] && ok "SSH server enabled" || warn "Could not enable SSH server: $_ssh_err"
-    else
-        _ssh_err=$(echo "yes" | sudo systemsetup -setremotelogin off 2>&1)
-        [ $? -eq 0 ] && ok "SSH server disabled" || warn "Could not disable SSH server: $_ssh_err"
-    fi
+    # Tuning must never turn Remote Login off. The default path is a no-op too.
+    ok "SSH Remote Login left unchanged ($current)"
 }
 
 apply_remote_apple_events() {
@@ -2522,34 +2715,41 @@ apply_remote_apple_events() {
 
 apply_gatekeeper() {
     local num="$1" desc="$2"
-    local current default="assessments enabled" optimized="assessments disabled"
+    local current default="assessments enabled" optimized="assessments enabled"
     current=$(spctl --status 2>/dev/null | head -1 || echo "?")
     _run_item "$num" "gatekeeper" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
-    local _gk_err
-    if [ "$_rc" -eq 2 ]; then
-        _gk_err=$(sudo spctl --master-enable 2>&1)
-        [ $? -eq 0 ] && ok "Gatekeeper re-enabled" || warn "Could not enable Gatekeeper: $_gk_err"
+    if echo "$current" | grep -qi "disabled"; then
+        local _gk_err
+        _gk_err=$(sudo spctl --master-enable 2>&1) || true
+        if sudo spctl --status 2>/dev/null | grep -qi "disabled"; then
+            warn "Could not enable Gatekeeper: ${_gk_err:-status still disabled}"
+        else
+            ok "Gatekeeper assessments enabled"
+        fi
     else
-        _gk_err=$(sudo spctl --master-disable 2>&1)
-        [ $? -eq 0 ] && ok "Gatekeeper disabled" || warn "Could not disable Gatekeeper: $_gk_err"
+        ok "Gatekeeper assessments left enabled ($current)"
     fi
 }
 
 apply_mdns_multicast() {
     local num="$1" desc="$2"
     local MDNS_PLIST="/Library/Preferences/com.apple.mDNSResponder.plist"
-    local current default="false (mDNS advertising active)" optimized="true (multicast suppressed)"
+    local current default="advertisements enabled" optimized="advertisements enabled"
     current=$(sudo defaults read "$MDNS_PLIST" NoMulticastAdvertisements 2>/dev/null || echo "(not set)")
     _run_item "$num" "mdns_multicast" "$desc" "$current" "$default" "$optimized"
     local _rc=$?; [ "$_rc" -eq 1 ] && return 0; [ "$DRY_RUN" = true ] && return 0
-    if [ "$_rc" -eq 2 ]; then
-        sudo defaults write "$MDNS_PLIST" NoMulticastAdvertisements -bool false
+    # Never suppress multicast. Clear a previous suppression so advertisements stay on.
+    if [ "$current" = "1" ] || [ "$current" = "true" ]; then
+        if sudo defaults write "$MDNS_PLIST" NoMulticastAdvertisements -bool false; then
+            sudo killall -HUP mDNSResponder 2>/dev/null || true
+            ok "mDNS advertisements re-enabled (NoMulticastAdvertisements = false)"
+        else
+            warn "Could not clear NoMulticastAdvertisements; mDNS may stay suppressed"
+        fi
     else
-        sudo defaults write "$MDNS_PLIST" NoMulticastAdvertisements -bool true
+        ok "mDNS advertisements left enabled (NoMulticastAdvertisements = ${current})"
     fi
-    sudo killall -HUP mDNSResponder 2>/dev/null || true
-    ok "mDNS NoMulticastAdvertisements = $( [ "$_rc" -eq 2 ] && echo false || echo true )"
 }
 
 apply_hosts_telemetry() {
@@ -2612,17 +2812,9 @@ apply_alf_firewall() {
 # --backup: snapshot all current preference values → restore script
 # ---------------------------------------------------------------------------
 run_backup() {
-    local RESTORE_SCRIPT="$SCRIPT_DIR/restore-$(date +%Y%m%d-%H%M%S).sh"
-    header "BACKUP MODE — snapshotting current values"
-    log "Writing restore script: $RESTORE_SCRIPT"
-    echo "#!/bin/bash" > "$RESTORE_SCRIPT"
-    echo "# Restore script generated by optimizations.sh --backup" >> "$RESTORE_SCRIPT"
-    echo "# Run: sudo ./$(basename "$RESTORE_SCRIPT") to revert all settings" >> "$RESTORE_SCRIPT"
-    echo "REAL_USER=\"${REAL_USER}\"" >> "$RESTORE_SCRIPT"
-    echo "dfw() { sudo -u \"\$REAL_USER\" defaults \"\$@\"; }" >> "$RESTORE_SCRIPT"
-    echo "" >> "$RESTORE_SCRIPT"
-
-    # Snapshot every defaults key touched by this script
+    # shellcheck source=preferences-backup.sh
+    source "$SCRIPT_DIR/preferences-backup.sh" || return 1
+    header "BACKUP: selected user preference domains only"
     local keys=(
         "NSGlobalDomain KeyRepeat"
         "NSGlobalDomain InitialKeyRepeat"
@@ -2679,45 +2871,18 @@ run_backup() {
         "com.apple.AppleMultitouchTrackpad Dragging"
     )
 
-    local saved=0
+    local key_pair domain
+    local -a domains=()
     for key_pair in "${keys[@]}"; do
-        local domain="${key_pair%% *}"
-        local key="${key_pair#* }"
-        local val
-        val=$(sudo -u "$REAL_USER" defaults read "$domain" "$key" 2>/dev/null) || continue
-        # Detect type
-        local type_flag="-string"
-        case "$val" in
-            0|1)                   type_flag="-bool" ;;
-            [0-9]*)                type_flag="-int" ;;
-            *"."[0-9]*)            type_flag="-float" ;;
-        esac
-        printf 'dfw write %s %s %s "%s"
-' "$domain" "$key" "$type_flag" "$val" >> "$RESTORE_SCRIPT"
-        saved=$((saved + 1))
+        domain="${key_pair%% *}"
+        domains+=("$domain")
     done
-
-    # Snapshot pmset
-    echo "" >> "$RESTORE_SCRIPT"
-    echo "# Power settings" >> "$RESTORE_SCRIPT"
-    pmset -g custom 2>/dev/null | while IFS= read -r line; do
-        echo "# $line" >> "$RESTORE_SCRIPT"
-    done
-
-    # Snapshot sysctl
-    echo "" >> "$RESTORE_SCRIPT"
-     echo "# sysctl (current values — apply manually if needed)" >> "$RESTORE_SCRIPT"
-     for k in kern.ipc.maxsockbuf net.inet.tcp.sendspace \
-               net.inet.tcp.recvspace kern.ipc.somaxconn kern.maxvnodes; do
-        local v
-        v=$(sysctl -n "$k" 2>/dev/null) || continue
-        echo "# sudo sysctl -w $k=$v" >> "$RESTORE_SCRIPT"
-    done
-
-    chmod +x "$RESTORE_SCRIPT"
-    ok "Backed up $saved preference keys"
-    ok "Restore script: $RESTORE_SCRIPT"
-    ok "Run to revert: sudo $RESTORE_SCRIPT"
+    backup_preferences "$SCRIPT_DIR" "$REAL_USER" "${domains[@]}" || {
+        err "Preference backup failed; no runnable partial restore was kept."; return 1;
+    }
+    ok "Typed preference snapshots: $PREFERENCE_BACKUP_DIR"
+    log "Restore selected entire domains: sudo /bin/bash \"$PREFERENCE_BACKUP_DIR/restore.sh\""
+    log "Partial backup: excludes system preferences, pmset, sysctl, PAM, hosts and removed files."
 }
 
 
@@ -2739,6 +2904,10 @@ dispatch_apply() {
 # ---------------------------------------------------------------------------
 _flush_prefs() {
     if [ "$DRY_RUN" = true ]; then return 0; fi
+    if [ "$MINIMAL_DESKTOP" = true ]; then
+        log "Minimal desktop: no forced UI restart; log out/in to refresh session preferences."
+        return 0
+    fi
     log "Flushing preference writes (cfprefsd)..."
     sudo -u "$REAL_USER" killall cfprefsd 2>/dev/null || killall cfprefsd 2>/dev/null || true
     sleep 1
@@ -2754,7 +2923,7 @@ _flush_prefs() {
 # --backup: run before checking work list (backup doesn't need items)
 if [ "$BACKUP_MODE" = true ]; then
     run_backup
-    exit 0
+    exit $?
 fi
 
 if [ ${#WORK_LIST[@]} -eq 0 ]; then
@@ -2768,7 +2937,6 @@ NUM=0
 
 for entry in "${WORK_LIST[@]}"; do
     NUM=$((NUM + 1))
-    orig_idx=$(echo "$entry" | cut -d'|' -f1)
     key=$(echo "$entry"      | cut -d'|' -f2)
     group=$(echo "$entry"    | cut -d'|' -f3)
     desc=$(echo "$entry"     | cut -d'|' -f4)
@@ -2777,10 +2945,12 @@ for entry in "${WORK_LIST[@]}"; do
         header "Processing ${#WORK_LIST[@]} optimization(s)"
     fi
 
+    ITEM_SKIPPED=false
     dispatch_apply "$NUM" "$key" "$desc"
     result=$?
-    if [ "$result" = 0 ] && [ "$DRY_RUN" = false ]; then
+    if [ "$result" = 0 ] && [ "$DRY_RUN" = false ] && [ "$ITEM_SKIPPED" = false ]; then
         APPLIED=$((APPLIED + 1))
+        [ "$key" != iogpu_wired_limit ] || GPU_APPLIED=$((GPU_APPLIED + 1))
     else
         SKIPPED=$((SKIPPED + 1))
     fi
@@ -2789,7 +2959,7 @@ done
 # ---------------------------------------------------------------------------
 # Flush + restart UI (skip on dry-run)
 # ---------------------------------------------------------------------------
-if [ "$DRY_RUN" = false ] && [ "$APPLIED" -gt 0 ]; then
+if [ "$DRY_RUN" = false ] && [ "$APPLIED" -gt "$GPU_APPLIED" ]; then
     echo ""
     _flush_prefs
     if [ "$SPOTLIGHT_CHANGED" = true ]; then
@@ -2806,13 +2976,15 @@ log "Items processed: ${#WORK_LIST[@]}"
 if [ "$DRY_RUN" = true ]; then
     log "DRY RUN — no changes made"
 else
-    log "Applied: $APPLIED  |  Skipped: $SKIPPED"
+    log "Processed (not independently verified): $APPLIED  |  Skipped: $SKIPPED  |  Warnings: $WARNINGS"
+    log "GPU-only changes do not flush preferences, restart UI, or install boot persistence."
     if [ "$APPLIED" -gt 0 ]; then
         echo ""
         echo "  Some changes require logout/login to fully take effect."
         echo "  Power settings take effect immediately."
-        echo "  sysctl settings persist via /etc/sysctl.conf across reboots."
+        echo "  GPU ceiling changes are runtime-only; existing boot customisations may reapply other values."
     fi
 fi
 log "Log: $LOG"
 echo ""
+[ "$WARNINGS" -eq 0 ]

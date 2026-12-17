@@ -27,9 +27,16 @@
 
 set -uo pipefail
 
+# Use a trusted, system-first PATH and a stable locale so command resolution
+# and text handling are not influenced by the invoking environment.
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export LC_ALL=C
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST="$SCRIPT_DIR/manifest.yaml"
-LOG="$SCRIPT_DIR/cleanup-$(date +%Y%m%d-%H%M%S).log"
+# Log path is empty for read-only runs (--dry-run/--list). An actual apply
+# allocates a root-owned log under /var/log below, never in the project dir.
+LOG=""
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -39,21 +46,55 @@ YES_ALL=false
 LIST_ONLY=false
 FEATURE_FILTER=""
 
+need_val() {
+    # need_val OPTION REMAINING_ARGC VALUE
+    local opt="$1" argc="$2" val="$3"
+    if [ "$argc" -lt 2 ]; then
+        echo "Option $opt requires a value" >&2; exit 2
+    fi
+    if [ -z "$val" ]; then
+        echo "Option $opt requires a non-empty value" >&2; exit 2
+    fi
+    case "$val" in
+        -*)      echo "Option $opt value must not begin with '-': $val" >&2; exit 2 ;;
+        ,*|*,)   echo "Option $opt value must not have a leading or trailing comma: $val" >&2; exit 2 ;;
+    esac
+    case "$val" in
+        *,,*)    echo "Option $opt value must not contain an empty element (',,'): $val" >&2; exit 2 ;;
+    esac
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)    DRY_RUN=true ;;
         --yes)        YES_ALL=true ;;
         --list)       LIST_ONLY=true ;;
-        --features)   FEATURE_FILTER="$2"; shift ;;
+        --features)   need_val "$1" "$#" "${2:-}"; FEATURE_FILTER="$2"; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
     shift
 done
+: "$YES_ALL"  # --yes is accepted for CLI consistency; this script never prompts
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-exec > >(tee -a "$LOG") 2>&1
+# An actual apply (not --dry-run or --list) writes to a root-owned log under
+# /var/log. Tee-ing to a predictable path inside the user-writable project
+# directory would let an attacker pre-create or symlink the target, so the log
+# is allocated with mktemp under 0077 and only after confirming we are root.
+if [ "$DRY_RUN" = false ] && [ "$LIST_ONLY" = false ]; then
+    if [ "$EUID" -ne 0 ]; then
+        echo "  ERR  Refusing to run: an actual apply must run as root (sudo)" >&2
+        exit 1
+    fi
+    umask 077
+    LOG=$(mktemp /var/log/machete-cleanup.XXXXXX) || {
+        echo "  ERR  Failed to allocate log file under /var/log via mktemp" >&2
+        exit 1
+    }
+    exec > >(tee -a "$LOG") 2>&1
+fi
 
 ts()     { date '+%H:%M:%S'; }
 log()    { echo "  [$(ts)] $*"; }
@@ -82,22 +123,52 @@ if [ "$LIST_ONLY" = true ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Root check
-# ---------------------------------------------------------------------------
-if [ "$(id -u)" -ne 0 ] && [ "$DRY_RUN" = false ]; then
-    err "Must be run as root: sudo ./cleanup.sh --features ..."
-    exit 1
-fi
-
-# ---------------------------------------------------------------------------
 # Resolve real user (sudo-safe)
 # ---------------------------------------------------------------------------
 REAL_USER="${SUDO_USER:-}"
 [ -z "$REAL_USER" ] && REAL_USER=$(stat -f "%Su" /dev/console 2>/dev/null || true)
 { [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; } && REAL_USER=$(logname 2>/dev/null || true)
 { [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; } && REAL_USER="$USER"
-REAL_HOME=$(eval echo "~$REAL_USER")
-REAL_UID=$(id -u "$REAL_USER" 2>/dev/null || echo "$(id -u)")
+REAL_HOME=$(dscl . -read "/Users/$REAL_USER" NFSHomeDirectory 2>/dev/null)
+REAL_HOME="${REAL_HOME#NFSHomeDirectory: }"
+REAL_UID=$(id -u "$REAL_USER" 2>/dev/null || true)
+
+# Validate the resolved user before any deletion, including --dry-run so the
+# preview never renders root-owned or system paths.
+{
+    case "$REAL_USER" in
+        ""|root|loginwindow|_mbsetupuser)
+            err "Refusing to run: resolved user '$REAL_USER' is empty or a system account"
+            exit 1 ;;
+    esac
+    if ! [[ "$REAL_UID" =~ ^[0-9]+$ ]] || [ "$REAL_UID" -eq 0 ]; then
+        err "Refusing to run: could not resolve a non-root UID for '$REAL_USER'"
+        exit 1
+    fi
+    case "$REAL_HOME" in
+        /*) ;;
+        *)  err "Refusing to run: resolved home '$REAL_HOME' is not an absolute path"
+            exit 1 ;;
+    esac
+    if [ ! -d "$REAL_HOME" ]; then
+        err "Refusing to run: resolved home '$REAL_HOME' is not an existing directory"
+        exit 1
+    fi
+    # Canonicalize before the unsafe-root check so a directory-service home that
+    # symlinks to / or /var/root cannot slip a dangerous path past the guards.
+    REAL_HOME=$(cd -P "$REAL_HOME" 2>/dev/null && pwd) || {
+        err "Refusing to run: resolved home could not be canonicalized"
+        exit 1
+    }
+    case "$REAL_HOME" in
+        /|/Users|/var|/private/var|/var/root|/private/var/root)
+            err "Refusing to run: resolved home '$REAL_HOME' is an unsafe directory"
+            exit 1 ;;
+        /*) ;;
+        *)  err "Refusing to run: canonical home '$REAL_HOME' is not an absolute path"
+            exit 1 ;;
+    esac
+}
 
 header "POST-DEBLOAT CLEANUP — macOS $(sw_vers -productVersion)"
 log "Manifest: $MANIFEST"
@@ -120,7 +191,10 @@ log "Features: ${FEATURES[*]}"
 # Inline Perl YAML parser — identical subset to debloat.sh, supports
 # user_group_containers and Spotlight bundle ID derivation from user_containers.
 # ---------------------------------------------------------------------------
-PARSER_PL=$(mktemp /tmp/.cleanup_parser_XXXXXX.pl)
+PARSER_PL=$(mktemp /tmp/.cleanup_parser_XXXXXX.pl) || {
+    err "Failed to allocate temporary parser file via mktemp"
+    exit 1
+}
 trap 'rm -f "$PARSER_PL"' EXIT
 
 cat > "$PARSER_PL" << 'PLEOF'
@@ -237,16 +311,56 @@ has_feature() {
 }
 
 # Helper: run as real user
-run_as_user() { sudo -u "$REAL_USER" "$@"; }
+run_as_user() { sudo -H -u "$REAL_USER" "$@"; }
 
-# Helper: safe rm with dry-run support
+# Helper: assert a path is a safe deletion target, i.e. an absolute descendant
+# of REAL_HOME/Library (never the Library root itself). It rejects any path
+# containing "/../" or "/./" components or a trailing "/." or "/..", then
+# canonicalizes the parent directory with `cd -P` and refuses the removal if
+# that physical parent escapes the physical REAL_HOME/Library. Any failure is
+# fatal (err + exit 1); callers must not proceed to rm on a rejected path.
+assert_safe_target() {
+    local path="$1"
+    local lib="$REAL_HOME/Library"
+
+    case "$path" in
+        /*) ;;
+        *)  err "Refusing to delete non-absolute path: $path"; exit 1 ;;
+    esac
+    # Reject traversal and dot components anywhere in the path.
+    case "$path" in
+        */../*|*/./*|*/..|*/.|*/)
+            err "Refusing to delete path with unsafe components: $path"; exit 1 ;;
+    esac
+    # Must live strictly under Library, not be Library itself.
+    case "$path" in
+        "$lib"|"$lib"/) err "Refusing to delete the Library root itself: $path"; exit 1 ;;
+        "$lib"/*) ;;
+        *) err "Refusing to delete path outside $lib: $path"; exit 1 ;;
+    esac
+    # The parent must exist and physically resolve inside the physical Library.
+    local parent canon_parent canon_lib
+    parent="${path%/*}"
+    canon_parent=$(cd -P "$parent" 2>/dev/null && pwd) || {
+        err "Refusing to delete: parent of '$path' could not be canonicalized"; exit 1; }
+    canon_lib=$(cd -P "$lib" 2>/dev/null && pwd) || {
+        err "Refusing to delete: '$lib' could not be canonicalized"; exit 1; }
+    case "$canon_parent" in
+        "$canon_lib"|"$canon_lib"/*) ;;
+        *) err "Refusing to delete: canonical parent '$canon_parent' is outside '$canon_lib'"; exit 1 ;;
+    esac
+}
+
+# Helper: safe rm with dry-run support. Validates the target first; a rejected
+# path aborts the script rather than warning and continuing.
 safe_rm() {
     local path="$1"
     if [ -e "$path" ] || [ -L "$path" ]; then
+        assert_safe_target "$path"
         if [ "$DRY_RUN" = true ]; then
-            echo "    [DRY]  rm -rf  $path"
+            echo "    [DRY]  rm -rf -- $path"
         else
-            rm -rf "$path" && ok "Removed: $path" || warn "Failed to remove: $path"
+            rm -rf -- "$path" && ok "Removed: $path" || { err "Failed to remove: $path"; exit 1; }
         fi
     fi
 }
@@ -263,15 +377,24 @@ GC_BASE="$REAL_HOME/Library/Group Containers"
 
 while IFS= read -r gc_id; do
     [ -z "$gc_id" ] && continue
+    # Each manifest-provided group-container ID must be a single, nonempty path
+    # component: no slash, no "." or "..", and no tab/newline. Reject anything
+    # else before it is ever joined onto GC_BASE.
+    case "$gc_id" in
+        .|..|*/*|*[$'\t\n']*)
+            err "Refusing: invalid group-container ID from manifest: '$gc_id'"
+            exit 1 ;;
+    esac
     gc_path="$GC_BASE/$gc_id"
     if [ -e "$gc_path" ]; then
+        assert_safe_target "$gc_path"
         if [ "$DRY_RUN" = true ]; then
-            echo "    [DRY]  rm -rf  \"$gc_path\""
+            echo "    [DRY]  rm -rf -- \"$gc_path\""
             DELETED=$((DELETED + 1))
         else
-            rm -rf "$gc_path" \
+            rm -rf -- "$gc_path" \
                 && { ok "Removed group container: $gc_id"; DELETED=$((DELETED + 1)); } \
-                || { warn "Failed: $gc_id"; SKIPPED=$((SKIPPED + 1)); }
+                || { err "Failed: $gc_id"; exit 1; }
         fi
     else
         log "Already absent: $gc_id"
@@ -580,10 +703,6 @@ header "PHASE 5: ICON SERVICES CACHE"
 
 # iconservicesd wrote 2.1 GB rebuilding the cache on first boot with removed-app entries.
 # Clear it so it rebuilds cleanly on next login.
-
-ICON_DIRS=(
-    "/private/var/folders"
-)
 
 if [ "$DRY_RUN" = true ]; then
     echo "    [DRY]  find /private/var/folders -name 'com.apple.iconservices' -type d -exec rm -rf {} +"

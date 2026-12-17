@@ -34,6 +34,7 @@
 # ==============================================================================
 
 set -uo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin LC_ALL=C
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -41,7 +42,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MANIFEST="$SCRIPT_DIR/manifest.yaml"
 MOUNT_POINT="/System/Volumes/Update/mnt1"
-LOG="$SCRIPT_DIR/debloat-$(date +%Y%m%d-%H%M%S).log"
+LOG="(read-only; no log created)"
 
 # ---------------------------------------------------------------------------
 # Argument parsing
@@ -56,6 +57,23 @@ FORCE_NO_SNAPSHOT=false
 FEATURE_FILTER=""
 SKIP_FILTER=""
 LIST_ONLY=false
+OP_FAILURES=0
+
+# Reject a missing/malformed value for an option that consumes $2.
+# A valid value: present, non-empty, not another option (leading -),
+# and not a malformed comma list (leading/trailing comma or empty element).
+need_value() {
+    local opt="$1"; local n="$2"; local val="${3-}"
+    if [ "$n" -lt 2 ]; then
+        echo "Missing value for $opt" >&2; exit 2
+    fi
+    case "$val" in
+        "")        echo "Missing value for $opt: empty" >&2; exit 2 ;;
+        -*)        echo "Missing value for $opt: '$val' looks like an option" >&2; exit 2 ;;
+        ,*|*,)     echo "Invalid value for $opt: '$val' has a leading/trailing comma" >&2; exit 2 ;;
+        *,,*)      echo "Invalid value for $opt: '$val' has an empty element" >&2; exit 2 ;;
+    esac
+}
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -66,18 +84,30 @@ while [[ $# -gt 0 ]]; do
         --verify)       VERIFY_ONLY=true ;;
         --yes)                YES_ALL=true ;;
         --force-no-snapshot)  FORCE_NO_SNAPSHOT=true ;;
-        --features)           FEATURE_FILTER="$2"; shift ;;
-        --skip)         SKIP_FILTER="$2"; shift ;;
+        --features)           need_value "$1" "$#" "${2-}"; FEATURE_FILTER="$2"; shift ;;
+        --skip)         need_value "$1" "$#" "${2-}"; SKIP_FILTER="$2"; shift ;;
         --list)         LIST_ONLY=true ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
     shift
 done
+mode_count=0
+for mode in "$SSV_ONLY" "$AGENTS_ONLY" "$USER_ONLY"; do
+    [ "$mode" = true ] && mode_count=$((mode_count + 1))
+done
+[ "$mode_count" -le 1 ] || { echo "Choose only one stage-only option." >&2; exit 2; }
 
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
-exec > >(tee -a "$LOG") 2>&1
+# Tee to a log file only on an actual apply run; dry-run, --list, and
+# --verify are read-only and must not create or append to a log.
+if [ "$DRY_RUN" = false ] && [ "$VERIFY_ONLY" = false ] && [ "$LIST_ONLY" = false ]; then
+    [ "$EUID" -eq 0 ] || { echo "Apply requires root: sudo ./debloat.sh" >&2; exit 1; }
+    umask 077
+    LOG=$(mktemp /var/log/machete-debloat.XXXXXX) || exit 1
+    exec > >(tee -a "$LOG") 2>&1
+fi
 
 ts() { date '+%H:%M:%S'; }
 log()  { echo "  [$(ts)] $*"; }
@@ -118,7 +148,7 @@ fi
 # ---------------------------------------------------------------------------
 # YAML parser — stdlib Perl only, no CPAN modules needed.
 # Perl ships with every macOS version, requires no CLT.
-# Written to /tmp/.debloat_parser_$$.pl at runtime.
+# Written to a private work directory at runtime.
 # Supports the exact manifest.yaml structure:
 #   indent-0  → feature name (top-level key)
 #   indent-2  → field key: scalar or start of list/dict
@@ -126,7 +156,11 @@ fi
 #   indent-6  → list item or key under patches sub-entry
 #   indent-8  → key-value inside replacements list-of-dicts
 # ---------------------------------------------------------------------------
-PARSER_PY="/tmp/.debloat_parser_$$.pl"
+# All script-owned temporary files live under a single private directory.
+# mktemp -d gives an unpredictable name; umask 077 locks it to this user.
+umask 077
+WORK_DIR=$(mktemp -d -t machete-debloat.XXXXXX) || exit 1
+PARSER_PY="$WORK_DIR/.debloat_parser.pl"
 cat > "$PARSER_PY" << 'PLEOF'
 #!/usr/bin/env perl
 use strict;
@@ -302,7 +336,10 @@ sub emit_ssv {
     my $e = sub {
         my $rel = shift;
         $rel =~ s/^\s+|\s+$//g;
-        return unless $rel;
+        $rel =~ s{^/}{};
+        die "Unsafe SSV path: $rel\n" if !$rel || $rel =~ m{(?:^|/)\.\.?(?:/|$)|[\x00-\x1f]};
+        die "Unsafe SSV root: $rel\n" unless $rel =~ m{^(?:System/(?:Applications|Library)/[^/]+|Applications/[^/]+|usr/[^/]+/[^/]+|Library/Apple/[^/]+)};
+        die "Refusing shared SSV directory: $rel\n" if $rel =~ m{^(?:System/Library/(?:Frameworks|PrivateFrameworks|CoreServices|LaunchAgents|LaunchDaemons|ExtensionKit|Extensions|AssetsV2)|usr/(?:bin|lib|libexec|share))/?$};
         return if $seen{$rel}++;
         print(($mount ? "$mount/$rel" : "/$rel") . "\n");
     };
@@ -360,6 +397,8 @@ sub emit_user_data {
     my %seen;
     my $e = sub {
         my ($tag, $path) = @_;
+        die "Unsafe user data path: $path\n" if $path =~ m{(?:^|/)\.\.?(?:/|$)|[\x00-\x1f]};
+        die "Invalid user home or component: $home\n" unless $home =~ m{^/.+} && $path =~ /^\Q$home\E\/Library\/(?:Containers|Group Containers|Preferences|Caches)\/[^\/]+$/;
         return if $seen{$path}++;
         print "$tag\t$path\n";
     };
@@ -402,7 +441,7 @@ die "Usage: parser.pl <manifest> <cmd> [args]\n" unless $manifest && $cmd;
 my $root = load($manifest);
 
 if ($cmd eq 'list_features') {
-    print "$_\n" for grep { $_ ne 'patches' } keys %$root;
+    print "$_\n" for sort grep { $_ ne 'patches' } keys %$root;
 
 } elsif ($cmd eq 'get_array' && @rest == 2) {
     print "$_\n" for get_array($root, $rest[0], $rest[1]);
@@ -444,18 +483,26 @@ PLEOF
 chmod +x "$PARSER_PY"
 
 # ---------------------------------------------------------------------------
-# Cleanup trap — remove all temp files on any exit (normal or error)
+# Cleanup trap — remove the private work directory on any exit (normal or error)
 # ---------------------------------------------------------------------------
-_CLEANUP_FILES=("$PARSER_PY")
 _cleanup() {
-    rm -f "${_CLEANUP_FILES[@]}" 2>/dev/null || true
-    rm -f /tmp/verify_*.XXXXXX /tmp/.verify_otool.* 2>/dev/null || true
-    rm -f /tmp/debloat_paths_$$ /tmp/debloat_tcclist_$$.plist /tmp/debloat_seclist_$$.plist 2>/dev/null || true
-    rm -f /tmp/debloat_bless_err_$$ /tmp/debloat_dock_ids.$$ /tmp/debloat_rm_err_$$ 2>/dev/null || true
+    rm -rf "$WORK_DIR" 2>/dev/null || true
 }
 trap _cleanup EXIT
 
 py() { perl "$PARSER_PY" "$MANIFEST" "$@"; }
+
+resolve_target_user() {
+    TARGET_USER="${SUDO_USER:-$(id -un)}"
+    [ "$TARGET_USER" = root ] && TARGET_USER=$(stat -f "%Su" /dev/console)
+    case "$TARGET_USER" in ""|root|loginwindow|_mbsetupuser) err "No valid target user."; exit 1 ;; esac
+    TARGET_UID=$(id -u "$TARGET_USER") || { err "Cannot resolve user: $TARGET_USER"; exit 1; }
+    [ "$TARGET_UID" -ne 0 ] || { err "Refusing uid 0 user data."; exit 1; }
+    USER_HOME=$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory) || exit 1
+    USER_HOME="${USER_HOME#NFSHomeDirectory: }"
+    USER_HOME=$(cd -P "$USER_HOME" && pwd) || exit 1
+    case "$USER_HOME" in /|/Users|/var|/private/var|/var/root|/private/var/root) err "Unsafe target home: $USER_HOME"; exit 1 ;; esac
+}
 
 # ---------------------------------------------------------------------------
 # Snapshot metadata — written to snapshot-metadata.tsv in the script dir.
@@ -493,9 +540,10 @@ fi
 # Build feature list (needed by --verify and execution phases alike)
 # ---------------------------------------------------------------------------
 ALL_FEATURES=()
+ALL_FEATURES_TEXT=$(py list_features) || { err "Manifest parser failed."; exit 1; }
 while IFS= read -r f; do
-    ALL_FEATURES+=("$f")
-done < <(py list_features || { err "Parser failed on list_features — check manifest.yaml syntax"; exit 1; })
+    [ -n "$f" ] && ALL_FEATURES+=("$f")
+done <<< "$ALL_FEATURES_TEXT"
 
 FEATURES=()
 if [ -n "$FEATURE_FILTER" ]; then
@@ -509,6 +557,11 @@ SKIP_LIST=()
 if [ -n "$SKIP_FILTER" ]; then
     IFS=',' read -ra SKIP_LIST <<< "$SKIP_FILTER"
 fi
+for f in "${FEATURES[@]}" ${SKIP_LIST[@]+"${SKIP_LIST[@]}"}; do
+    if ! printf '%s\n' "$ALL_FEATURES_TEXT" | grep -Fx "$f" >/dev/null; then
+        err "Unknown feature: $f"; exit 2
+    fi
+done
 FINAL_FEATURES=()
 for f in "${FEATURES[@]}"; do
     skip=false
@@ -517,6 +570,7 @@ for f in "${FEATURES[@]}"; do
     done
     $skip || FINAL_FEATURES+=("$f")
 done
+[ -n "${FINAL_FEATURES[*]:-}" ] || { err "No features selected."; exit 2; }
 
 log "Features to process: ${#FINAL_FEATURES[@]}"
 for f in "${FINAL_FEATURES[@]}"; do log "  - $f"; done
@@ -592,7 +646,7 @@ run_verify() {
     # Python script: recursive otool walk, outputs one normalised framework
     # dir per line. Uses stdlib only — works without PyYAML.
     local OTOOL_WALKER
-    OTOOL_WALKER=$(mktemp /tmp/.verify_otool.XXXXXX.py)
+    OTOOL_WALKER=$(mktemp "$WORK_DIR/.verify_otool.XXXXXX.py")
     cat > "$OTOOL_WALKER" << 'PYEOF'
 #!/usr/bin/env python3
 import subprocess, sys, os, re
@@ -649,8 +703,11 @@ PYEOF
 
     log "Scanning ${#KEPT_BINARIES[@]} kept binaries (depth 8, may take ~30s)..."
     local KEPT_DEPS_FILE
-    KEPT_DEPS_FILE=$(mktemp /tmp/verify_kept_deps.XXXXXX)
-    python3 "$OTOOL_WALKER" "${KEPT_BINARIES[@]}" 2>/dev/null | sort -u > "$KEPT_DEPS_FILE"
+    KEPT_DEPS_FILE=$(mktemp "$WORK_DIR/verify_kept_deps.XXXXXX")
+    if ! python3 "$OTOOL_WALKER" "${KEPT_BINARIES[@]}" 2>/dev/null | sort -u > "$KEPT_DEPS_FILE"; then
+        err "Kept-binary dependency scan failed; cannot verify deletion safety."
+        exit 1
+    fi
     local DEP_COUNT
     DEP_COUNT=$(wc -l < "$KEPT_DEPS_FILE" | tr -d ' ')
     log "Unique framework paths linked by kept binaries: $DEP_COUNT"
@@ -667,9 +724,9 @@ PYEOF
 
     # Collect all planned-delete frameworks from manifest
     local ALL_FW_FILE
-    ALL_FW_FILE=$(mktemp /tmp/verify_manifest_fw.XXXXXX)
+    ALL_FW_FILE=$(mktemp "$WORK_DIR/verify_manifest_fw.XXXXXX")
     # Use the manifest parser (stdlib, no PyYAML) to extract frameworks
-    python3 "$PARSER_PY" "$MANIFEST" dump_frameworks > "$ALL_FW_FILE"
+    perl "$PARSER_PY" "$MANIFEST" dump_frameworks > "$ALL_FW_FILE" || { err "Manifest parser failed."; exit 1; }
 
     while IFS= read -r fw_path; do
         [ -z "$fw_path" ] && continue
@@ -693,7 +750,7 @@ PYEOF
             local linked_by
             linked_by=$(python3 "$OTOOL_WALKER" "${KEPT_BINARIES[@]}" 2>/dev/null \
                 | grep -F "$fw_dir" | head -1 || echo "see otool scan")
-            printf "  [UNSAFE]   %-70s  ← linked by kept binary\n" "$fw_dir"
+            printf "  [UNSAFE]   %-70s  ← linked by %s\n" "$fw_dir" "${linked_by:-see otool scan}"
             V_UNSAFE=$((V_UNSAFE + 1))
             UNSAFE_LIST+=("$fw_dir")
         else
@@ -727,7 +784,7 @@ PYEOF
             printf "  [UNLOADED] %s\n" "$kext_name"
             V_KEXT_UNLOADED=$((V_KEXT_UNLOADED + 1))
         fi
-    done < <(python3 "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${FINAL_FEATURES[@]}" \
+    done < <(perl "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${FINAL_FEATURES[@]}" \
         | grep '\.kext$')
 
     log "Kext check: UNLOADED=$V_KEXT_UNLOADED  LOADED(unexpected)=$V_KEXT_LOADED"
@@ -783,8 +840,8 @@ PYEOF
 
     # V4 plist check — single call for all agent/daemon plists
     local ALL_PLISTS_FILE
-    ALL_PLISTS_FILE=$(mktemp /tmp/verify_plists.XXXXXX)
-    python3 "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${FINAL_FEATURES[@]}" \
+    ALL_PLISTS_FILE=$(mktemp "$WORK_DIR/verify_plists.XXXXXX")
+    perl "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${FINAL_FEATURES[@]}" \
         | grep -E 'LaunchAgents/|LaunchDaemons/' > "$ALL_PLISTS_FILE"
 
     while IFS= read -r rel_path; do
@@ -803,8 +860,8 @@ PYEOF
 
     local UID_V="${SUDO_UID:-$(id -u)}"
     local AGENT_STATE_FILE DAEMON_STATE_FILE
-    AGENT_STATE_FILE=$(mktemp /tmp/verify_agents.XXXXXX)
-    DAEMON_STATE_FILE=$(mktemp /tmp/verify_daemons.XXXXXX)
+    AGENT_STATE_FILE=$(mktemp "$WORK_DIR/verify_agents.XXXXXX")
+    DAEMON_STATE_FILE=$(mktemp "$WORK_DIR/verify_daemons.XXXXXX")
     "$LAUNCHCTL" print-disabled "gui/$UID_V"  2>/dev/null > "$AGENT_STATE_FILE"
     "$LAUNCHCTL" print-disabled "system"       2>/dev/null > "$DAEMON_STATE_FILE"
 
@@ -824,7 +881,7 @@ PYEOF
             printf "  [UNKNOWN]  agent  %s  ← not in launchctl registry\n" "$label"
             V_AGENT_UNKNOWN=$((V_AGENT_UNKNOWN + 1))
         fi
-    done < <(python3 "$PARSER_PY" "$MANIFEST" dump_agents "${FINAL_FEATURES[@]}")
+    done < <(perl "$PARSER_PY" "$MANIFEST" dump_agents "${FINAL_FEATURES[@]}")
 
     while IFS= read -r label; do
         [ -z "$label" ] && continue
@@ -838,7 +895,7 @@ PYEOF
             printf "  [UNKNOWN]  daemon %s  ← not in launchctl registry\n" "$label"
             V_DAEMON_UNKNOWN=$((V_DAEMON_UNKNOWN + 1))
         fi
-    done < <(python3 "$PARSER_PY" "$MANIFEST" dump_daemons "${FINAL_FEATURES[@]}")
+    done < <(perl "$PARSER_PY" "$MANIFEST" dump_daemons "${FINAL_FEATURES[@]}")
 
     log "Agent state:  ENABLED=$V_AGENT_ENABLED  DISABLED=$V_AGENT_DISABLED  UNKNOWN=$V_AGENT_UNKNOWN"
     log "Daemon state: ENABLED=$V_DAEMON_ENABLED  DISABLED=$V_DAEMON_DISABLED  UNKNOWN=$V_DAEMON_UNKNOWN"
@@ -860,7 +917,7 @@ PYEOF
             printf "  [ABSENT]   %s\n" "$full_path"
             V_ABSENT=$((V_ABSENT + 1))
         fi
-    done < <(python3 "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${FINAL_FEATURES[@]}")
+    done < <(perl "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${FINAL_FEATURES[@]}")
 
     log "SSV path check: PRESENT=$V_PRESENT  ABSENT(already gone)=$V_ABSENT"
 
@@ -869,13 +926,8 @@ PYEOF
     # -----------------------------------------------------------------------
     header "V7: User data existence check"
 
-    local USER_HOME_V
-    if [ -n "${SUDO_USER:-}" ]; then
-        USER_HOME_V=$(dscl . -read /Users/"$SUDO_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
-        [ -z "$USER_HOME_V" ] && USER_HOME_V=$(eval echo "~$SUDO_USER")
-    else
-        USER_HOME_V="$HOME"
-    fi
+    resolve_target_user
+    local USER_HOME_V="$USER_HOME"
 
     local V_USER_PRESENT=0 V_USER_ABSENT=0
     # V7: single call for all user data paths
@@ -887,7 +939,7 @@ PYEOF
         else
             printf "  [ABSENT]   %s\n" "$upath"; V_USER_ABSENT=$((V_USER_ABSENT+1))
         fi
-    done < <(python3 "$PARSER_PY" "$MANIFEST" dump_user_data "$USER_HOME_V" "${FINAL_FEATURES[@]}")
+    done < <(perl "$PARSER_PY" "$MANIFEST" dump_user_data "$USER_HOME_V" "${FINAL_FEATURES[@]}")
 
     log "User data: PRESENT=$V_USER_PRESENT  ABSENT(already gone)=$V_USER_ABSENT"
 
@@ -922,7 +974,7 @@ PYEOF
     else
         ok "═══════════════════════════════════════════════════════════"
         ok "  VERIFY PASSED — no unsafe framework deletions detected."
-        ok "  Manifest is safe to execute."
+        ok "Static scan only; dynamic loading, login and remote access still need integration testing."
         ok "═══════════════════════════════════════════════════════════"
     fi
 
@@ -930,6 +982,11 @@ PYEOF
     rm -f "$KEPT_DEPS_FILE" "$ALL_FW_FILE" "$AGENT_STATE_FILE" \
           "$DAEMON_STATE_FILE" "$OTOOL_WALKER"
 }
+# Verification must exit before Phase A can create or select snapshots.
+if [ "$VERIFY_ONLY" = true ]; then
+    run_verify
+    exit $?
+fi
 
 
 if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
@@ -961,7 +1018,6 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
         | awk '/Preboot/{print "/dev/"$NF; exit}')
     [ -z "$PREBOOT_DEV" ] && PREBOOT_DEV=$(diskutil list 2>/dev/null \
         | awk '/Preboot/{print "/dev/"$NF; exit}')
-    PREBOOT_MOUNT="/System/Volumes/Preboot"
 
     log "Preboot volume:     ${PREBOOT_DEV:-(not detected)}"
 
@@ -981,8 +1037,12 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
 
     # -- Build path list --
     log "[A2] Building SSV deletion path list..."
-    PATHS_FILE="/tmp/debloat_paths_$$"
-    > "$PATHS_FILE"
+    PATHS_FILE="$WORK_DIR/debloat_paths"
+    RAW_PATHS_FILE="$WORK_DIR/ssv_paths.txt"
+    perl "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${FINAL_FEATURES[@]}" > "$RAW_PATHS_FILE" || {
+        err "Unsafe or invalid SSV paths; refusing all changes."; exit 1;
+    }
+    : > "$PATHS_FILE"
     COUNT_TOTAL=0
     COUNT_EXISTS=0
 
@@ -994,7 +1054,7 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
             printf '%s\0' "$MOUNT_POINT/$rel_path" >> "$PATHS_FILE"
             COUNT_EXISTS=$((COUNT_EXISTS + 1))
         fi
-    done < <(perl "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${FINAL_FEATURES[@]}")
+    done < "$RAW_PATHS_FILE"
 
     log "Total paths in manifest:  $COUNT_TOTAL"
     log "Paths that exist on /:    $COUNT_EXISTS"
@@ -1008,8 +1068,8 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
 
     # -- Pre-generate TCC plist --
     log "[A3] Generating TCC/Section plists..."
-    TCC_PLIST_FILE="/tmp/debloat_tcclist_$$.plist"
-    SEC_PLIST_FILE="/tmp/debloat_seclist_$$.plist"
+    TCC_PLIST_FILE="$WORK_DIR/debloat_tcclist.plist"
+    SEC_PLIST_FILE="$WORK_DIR/debloat_seclist.plist"
 
     # TCCServiceList: keep only the entries that are safe/required
     # Full rewrite — keeps Location, BT, LocalNetwork, Mic, Camera, FDA, Accessibility,
@@ -1106,7 +1166,6 @@ SECEOF
     if [ "$DRY_RUN" = false ]; then
         log "[A4] Managing rolling restore snapshot..."
         # Check for existing restore snapshot
-        EXISTING_RESTORE=$(diskutil apfs listSnapshots "$SNAP_DEV" 2>/dev/null             | awk '/com\.apple\.debloat\.restore/{found=1} found && /XID:/{print; exit}')
         EXISTING_RESTORE_UUID=$(diskutil apfs listSnapshots "$SNAP_DEV" 2>/dev/null             | awk '/^\+-- /{uuid=$NF} /com\.apple\.debloat\.restore/{print uuid; exit}')
 
         if [ -n "$EXISTING_RESTORE_UUID" ]; then
@@ -1191,6 +1250,7 @@ SECEOF
             echo "#"
             echo "# OR just run the interactive restore script (recommended):"
             echo "#   $SCRIPT_DIR/restore.sh"
+            echo "# Keep restore.sh and apfs.sh together on the external drive."
             echo "#"
             echo "# System volume:  $BASE_DEVICE"
             echo "# Preboot volume: ${PREBOOT_DEV:-(unknown — find with: diskutil list | grep Preboot)}"
@@ -1241,6 +1301,7 @@ SECEOF
         fi
         echo "  ╠═══════════════════════════════════════════════════════════╣"
         printf "  ║  Full script: %-46s║\n" "$(basename "$(dirname "$RESTORE_CMD_FILE")")/restore.sh"
+        printf "  ║  %-55s║\n" "Keep restore.sh + apfs.sh together on this drive"
         printf "  ║  Full file:   %-46s║\n" "$(basename "$RESTORE_CMD_FILE")"
         echo "  ╚═══════════════════════════════════════════════════════════╝"
         echo ""
@@ -1284,6 +1345,7 @@ SECEOF
             printf "  │  %-67s│\n" "reboot"
             echo "  │                                                                 │"
             printf "  │  Or just run: %-53s│\n" "./restore.sh  (interactive, from this drive)"
+            printf "  │  %-67s│\n" "Keep restore.sh + apfs.sh together on this drive"
             echo "  └─────────────────────────────────────────────────────────────────┘"
             echo ""
             log "RESTORE_SNAPSHOT_UUID=$RESTORE_SNAP_UUID"
@@ -1292,13 +1354,6 @@ SECEOF
     echo ""
 fi # end Phase A
 
-# ---------------------------------------------------------------------------
-# --verify: run audit and exit (never modifies anything)
-# ---------------------------------------------------------------------------
-if [ "$VERIFY_ONLY" = true ]; then
-    run_verify
-    exit $?
-fi
 
 # ===========================================================================
 # PHASE B: SSV MOUNT WINDOW
@@ -1356,7 +1411,10 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ] && [ "$DRY_RUN" = fals
         echo ""
         # Rebuild PATHS_FILE for confirmed features only
         log "Rebuilding deletion list for confirmed features..."
-        > "$PATHS_FILE"
+        perl "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${CONFIRMED_FEATURES[@]}" > "$RAW_PATHS_FILE" || {
+            err "Unsafe confirmed SSV paths; refusing deletion."; exit 1;
+        }
+        : > "$PATHS_FILE"
         COUNT_EXISTS=0
         while IFS= read -r _rp; do
             [ -z "$_rp" ] && continue
@@ -1365,7 +1423,7 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ] && [ "$DRY_RUN" = fals
                 printf '%s\0' "$MOUNT_POINT/$_rp" >> "$PATHS_FILE"
                 COUNT_EXISTS=$((COUNT_EXISTS + 1))
             fi
-        done < <(perl "$PARSER_PY" "$MANIFEST" dump_ssv_paths "" "${CONFIRMED_FEATURES[@]}")
+        done < "$RAW_PATHS_FILE"
         log "Confirmed SSV paths to delete: $COUNT_EXISTS"
     fi
     # Replace FINAL_FEATURES with confirmed set for all remaining phases
@@ -1450,8 +1508,8 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ] && [ "$DRY_RUN" = fals
         done < "$PATHS_FILE"
 
         # Run the deletion — capture stderr so errors are logged, not swallowed
-        _RM_ERR_FILE="/tmp/debloat_rm_err_$$"
-        xargs -0 rm -rf < "$PATHS_FILE" 2>"$_RM_ERR_FILE" || true
+        _RM_ERR_FILE="$WORK_DIR/debloat_rm_err"
+        if ! xargs -0 rm -rf -- < "$PATHS_FILE" 2>"$_RM_ERR_FILE"; then OP_FAILURES=$((OP_FAILURES + 1)); fi
         if [ -s "$_RM_ERR_FILE" ]; then
             warn "[B2] rm errors (paths that could not be deleted):"
             while IFS= read -r _rmerr; do
@@ -1467,8 +1525,8 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ] && [ "$DRY_RUN" = fals
     TCC_DIR="$MOUNT_POINT/System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex/Contents/Resources"
     if [ -d "$TCC_DIR" ]; then
         # Backup originals
-        [ -f "$TCC_DIR/TCCServiceList.plist" ]    && cp "$TCC_DIR/TCCServiceList.plist"    /tmp/_tcclist_orig_$$.plist
-        [ -f "$TCC_DIR/SectionServiceList.plist" ] && cp "$TCC_DIR/SectionServiceList.plist" /tmp/_seclist_orig_$$.plist
+        [ -f "$TCC_DIR/TCCServiceList.plist" ]    && cp "$TCC_DIR/TCCServiceList.plist"    "$WORK_DIR/_tcclist_orig.plist"
+        [ -f "$TCC_DIR/SectionServiceList.plist" ] && cp "$TCC_DIR/SectionServiceList.plist" "$WORK_DIR/_seclist_orig.plist"
         cp "$TCC_PLIST_FILE" "$TCC_DIR/TCCServiceList.plist"    2>/dev/null && log "TCCServiceList written"    || warn "TCCServiceList write failed (non-fatal)"
         cp "$SEC_PLIST_FILE" "$TCC_DIR/SectionServiceList.plist" 2>/dev/null && log "SectionServiceList written" || warn "SectionServiceList write failed (non-fatal)"
     else
@@ -1507,7 +1565,7 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ] && [ "$DRY_RUN" = fals
     log "[B4b] Patching storeuid Info.plist (removing CFBundleVisibleComponentName)..."
     STOREUID_PLIST="$MOUNT_POINT/System/Library/PrivateFrameworks/CommerceKit.framework/Versions/A/Resources/storeuid.app/Contents/Info.plist"
     if [ -f "$STOREUID_PLIST" ]; then
-        cp "$STOREUID_PLIST" /tmp/_storeuid_info_original.plist 2>/dev/null || true
+        cp "$STOREUID_PLIST" "$WORK_DIR/_storeuid_info_original.plist" 2>/dev/null || true
         if /usr/libexec/PlistBuddy -c "Print :CFBundleVisibleComponentName" "$STOREUID_PLIST" &>/dev/null; then
             /usr/libexec/PlistBuddy -c "Delete :CFBundleVisibleComponentName" "$STOREUID_PLIST" \
                 && log "storeuid CFBundleVisibleComponentName deleted — App Store item will not appear in Apple menu" \
@@ -1535,11 +1593,11 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ] && [ "$DRY_RUN" = fals
         err "  mount_apfs -o nobrowse $BASE_DEVICE $MOUNT_POINT"
         err "  bless --mount $MOUNT_POINT --create-snapshot --setBoot"
         err "  reboot"
-        err "  — or run restore.sh from this drive for an interactive menu —"
+        err "  — or run restore.sh from this drive (keep apfs.sh beside it) —"
         exit 1
     fi
 
-    BLESS_ERR_FILE="/tmp/debloat_bless_err_$$"
+    BLESS_ERR_FILE="$WORK_DIR/debloat_bless_err"
     if bless --mount "$MOUNT_POINT" --create-snapshot --setBoot 2>"$BLESS_ERR_FILE"; then
         ELAPSED=$(( $(date +%s) - MOUNT_START ))
         ok "bless SUCCESS (total mount window: ${ELAPSED}s)"
@@ -1561,7 +1619,7 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ] && [ "$DRY_RUN" = fals
         err "    mount_apfs -o nobrowse $BASE_DEVICE $MOUNT_POINT"
         err "    bless --mount $MOUNT_POINT --create-snapshot --setBoot"
         err "    reboot"
-        err "  — or run restore.sh from this drive for an interactive menu —"
+        err "  — or run restore.sh from this drive (keep apfs.sh beside it) —"
         if [ -n "$OS_UPDATE_UUID" ]; then
         err "  Option 2 — boot original snapshot (reverts all SSV changes):"
         err "    mount_apfs -o nobrowse ${PREBOOT_DEV:-/dev/diskXsY(Preboot)} /System/Volumes/Preboot"
@@ -1640,7 +1698,7 @@ if [ "$AGENTS_ONLY" = false ] && [ "$USER_ONLY" = false ] && [ "$DRY_RUN" = fals
         log "  # 3. Set boot snapshot:"
         log "  bless --mount /System/Volumes/Update/mnt1 --setBoot --snapshot $RESTORE_SNAP_UUID"
         log "  reboot"
-        log "  — or run restore.sh from this drive for an interactive menu —"
+        log "  — or run restore.sh from this drive (keep apfs.sh beside it) —"
         log "══════════════════════════════════════════════════════════════"
         echo ""
     fi
@@ -1659,7 +1717,8 @@ if [ "$SSV_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
     header "PHASE D: DISABLE LAUNCH AGENTS & DAEMONS"
 
     # Resolve real user UID (works under sudo)
-    UID_CURRENT="${SUDO_UID:-$(id -u)}"
+    resolve_target_user
+    UID_CURRENT="$TARGET_UID"
     log "Targeting gui/$UID_CURRENT domain"
 
     AGENT_DISABLED=0
@@ -1675,26 +1734,34 @@ if [ "$SSV_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
     refresh_agent_cache
     refresh_daemon_cache
 
-    # Pre-flight: ensure critical agents are ENABLED before we touch anything
+    # Pre-flight: ensure critical agents are ENABLED before we touch anything.
+    # launchctl enable mutates live state, so skip it entirely on --dry-run.
     log "[D0] Re-enabling protected agents (idempotent guard)..."
-    for must_keep in \
-        "gui/$UID_CURRENT/com.apple.xtyped" \
-        "gui/$UID_CURRENT/com.apple.mediaremoteagent" \
-        "gui/$UID_CURRENT/com.apple.rcd" \
-        "gui/$UID_CURRENT/com.apple.BTServer.cloudpairing" \
-        "gui/$UID_CURRENT/com.apple.bluetoothaudiod" \
-        "gui/$UID_CURRENT/com.apple.cloudpaird" \
-        "system/com.apple.AirPlayXPCHelper" \
-        "system/com.apple.audioanalyticsd" \
-        "system/com.apple.audio.isolated.historicalaudiod" \
-        "system/com.apple.audio.coreaudiod" \
-        "system/com.apple.audiomxd" \
-        "system/com.apple.PerfPowerServicesExtended" \
-        "system/com.apple.PerfPowerServices" \
-    ; do
-        launchctl enable "$must_keep" 2>/dev/null || true
-    done
-    log "Protected agents confirmed enabled."
+    _PROTECTED_KEEP=(
+        "gui/$UID_CURRENT/com.apple.xtyped"
+        "gui/$UID_CURRENT/com.apple.mediaremoteagent"
+        "gui/$UID_CURRENT/com.apple.rcd"
+        "gui/$UID_CURRENT/com.apple.BTServer.cloudpairing"
+        "gui/$UID_CURRENT/com.apple.bluetoothaudiod"
+        "gui/$UID_CURRENT/com.apple.cloudpaird"
+        "system/com.apple.AirPlayXPCHelper"
+        "system/com.apple.audioanalyticsd"
+        "system/com.apple.audio.isolated.historicalaudiod"
+        "system/com.apple.audio.coreaudiod"
+        "system/com.apple.audiomxd"
+        "system/com.apple.PerfPowerServicesExtended"
+        "system/com.apple.PerfPowerServices"
+    )
+    if [ "$DRY_RUN" = false ]; then
+        for must_keep in "${_PROTECTED_KEEP[@]}"; do
+            launchctl enable "$must_keep" 2>/dev/null || true
+        done
+        log "Protected agents confirmed enabled."
+    else
+        for must_keep in "${_PROTECTED_KEEP[@]}"; do
+            echo "    WOULD KEEP PROTECTED (enable): $must_keep"
+        done
+    fi
 
     disable_agent() {
         # Accepts full label (com.apple.foo) — dump_agents already resolves prefix
@@ -1707,8 +1774,9 @@ if [ "$SSV_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
         fi
         local _lc_err
         _lc_err=$(launchctl disable "gui/$UID_CURRENT/$label" 2>&1)
-        if [ $? -ne 0 ] && [ -n "$_lc_err" ]; then
-            warn "  launchctl disable agent $label: $_lc_err"
+        if [ $? -ne 0 ]; then
+            err "launchctl disable agent $label: $_lc_err"
+            OP_FAILURES=$((OP_FAILURES + 1)); return 1
         fi
         AGENT_DISABLED=$((AGENT_DISABLED + 1))
     }
@@ -1723,8 +1791,9 @@ if [ "$SSV_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
         fi
         local _lc_err
         _lc_err=$(launchctl disable "system/$label" 2>&1)
-        if [ $? -ne 0 ] && [ -n "$_lc_err" ]; then
-            warn "  launchctl disable daemon $label: $_lc_err"
+        if [ $? -ne 0 ]; then
+            err "launchctl disable daemon $label: $_lc_err"
+            OP_FAILURES=$((OP_FAILURES + 1)); return 1
         fi
         sleep 0.05
         DAEMON_DISABLED=$((DAEMON_DISABLED + 1))
@@ -1813,7 +1882,7 @@ if [ "$SSV_ONLY" = false ] && [ "$USER_ONLY" = false ]; then
                 PK_COUNT=$((PK_COUNT + 1))
             else
                 warn "  pluginkit ignore $bundle_id: $_pk_err"
-                PK_FAIL=$((PK_FAIL + 1))
+                PK_FAIL=$((PK_FAIL + 1)); OP_FAILURES=$((OP_FAILURES + 1))
             fi
         fi
     done < <(perl "$PARSER_PY" "$MANIFEST" dump_pluginkit "${FINAL_FEATURES[@]}")
@@ -1829,13 +1898,7 @@ fi # end Phase E
 if [ "$SSV_ONLY" = false ] && [ "$AGENTS_ONLY" = false ]; then
     header "PHASE F: USER DATA CLEANUP"
 
-    # Resolve real user home dir
-    if [ -n "${SUDO_USER:-}" ]; then
-        USER_HOME=$(dscl . -read /Users/"$SUDO_USER" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
-        [ -z "$USER_HOME" ] && USER_HOME=$(eval echo "~$SUDO_USER")
-    else
-        USER_HOME="$HOME"
-    fi
+    resolve_target_user
     log "User home: $USER_HOME"
 
     F_DELETED=0
@@ -1843,18 +1906,29 @@ if [ "$SSV_ONLY" = false ] && [ "$AGENTS_ONLY" = false ]; then
 
     safe_rm() {
         local path="$1"
+        local parent library
+        case "$path" in
+            "$USER_HOME"/Library/*) ;;
+            *) err "Cleanup outside target Library: $path"; OP_FAILURES=$((OP_FAILURES + 1)); return 1 ;;
+        esac
+        case "$path" in */../*|*/./*|*/..|*/.) err "Unsafe cleanup path: $path"; OP_FAILURES=$((OP_FAILURES + 1)); return 1 ;; esac
+        [ -e "$path" ] || [ -L "$path" ] || { F_MISSING=$((F_MISSING + 1)); return 0; }
+        library=$(cd -P "$USER_HOME/Library" && pwd) || { OP_FAILURES=$((OP_FAILURES + 1)); return 1; }
+        parent=$(cd -P "$(dirname "$path")" && pwd) || { OP_FAILURES=$((OP_FAILURES + 1)); return 1; }
+        case "$parent" in "$library"/*) ;; *) err "Cleanup parent escapes Library: $path"; OP_FAILURES=$((OP_FAILURES + 1)); return 1 ;; esac
         if [ -e "$path" ] || [ -L "$path" ]; then
             if [ "$DRY_RUN" = true ]; then
                 echo "    [DRY]  rm -rf  $path"
                 F_DELETED=$((F_DELETED + 1))
             else
                 local _rm_err
-                _rm_err=$(rm -rf "$path" 2>&1)
+                _rm_err=$(rm -rf -- "$path" 2>&1)
                 # rm -rf rarely exits nonzero — verify deletion by checking existence
                 if [ ! -e "$path" ] && [ ! -L "$path" ]; then
                     F_DELETED=$((F_DELETED + 1))
                 else
-                    warn "Failed to remove (still exists): $path${_rm_err:+ — $_rm_err}"
+                    err "Failed to remove: $path${_rm_err:+ — $_rm_err}"
+                    OP_FAILURES=$((OP_FAILURES + 1))
                 fi
             fi
         else
@@ -1940,6 +2014,7 @@ else
             echo "  │     reboot                                                      │"
             echo "  │                                                                 │"
             printf "  │  Or run: %-59s│\n" "./restore.sh  (interactive, from your external drive)"
+            printf "  │  %-67s│\n" "Keep restore.sh + apfs.sh together on this drive"
             printf "  │  Restore UUID: %-53s│\n" "$RESTORE_SNAP_UUID"
             echo "  └─────────────────────────────────────────────────────────────────┘"
             echo ""
@@ -1954,4 +2029,4 @@ else
     fi
 fi
 
-exit 0
+[ "${BLESS_OK:-true}" != false ] && [ "$OP_FAILURES" -eq 0 ]

@@ -26,12 +26,13 @@
 # ==============================================================================
 
 set -uo pipefail
-
-# ── Resolve own path (for self-referencing in messages) ───────────────────────
-SCRIPT_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=apfs.sh
+source "$SCRIPT_DIR/apfs.sh" || exit 1
 
 # ── Colour helpers ────────────────────────────────────────────────────────────
-RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; BOLD=$'\033[1m'; RESET=$'\033[0m'
+RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'; RESET=$'\033[0m'
 ok()   { echo "${GREEN}  OK   $*${RESET}"; }
 warn() { echo "${YELLOW}  WARN $*${RESET}"; }
 err()  { echo "${RED}  ERR  $*${RESET}"; }
@@ -48,6 +49,8 @@ echo ""
 if [ "$(id -u)" -ne 0 ]; then
     die "Must be run as root. In Recovery Terminal, commands run as root automatically."
 fi
+[ $# -le 1 ] || die "Usage: $0 [snapshot-uuid]"
+if [ $# -eq 1 ]; then apfs_valid_uuid "$1" || die "Invalid snapshot UUID: $1"; fi
 
 # ── Auto-detect volume devices from diskutil ──────────────────────────────────
 # Cannot use "/" to find the system volume — in Recovery, "/" is the recovery
@@ -58,13 +61,10 @@ log "Detecting volume layout..."
 # Primary: find the volume with APFS role "(System)" — works regardless of volume name
 SYSTEM_ID=$(diskutil apfs list 2>/dev/null \
     | awk '/APFS Volume Disk.*Role.*System/{
-        for(i=1;i<=NF;i++) if($i ~ /^disk[0-9]/) {print $i; exit}
-    }')
-if [ -z "$SYSTEM_ID" ]; then
-    # Fallback: search diskutil list for a non-Data volume in the largest APFS container
-    # (handles edge cases where diskutil apfs list isn't available)
-    SYSTEM_ID=$(diskutil list 2>/dev/null \
-        | awk '/APFS Volume [^-]/{id=$NF} /APFS Snapshot/{print id; exit}')
+        for(i=1;i<=NF;i++) if($i ~ /^disk[0-9]/) {print $i}
+    }') || die "Cannot read APFS layout."
+if [[ $SYSTEM_ID == *$'\n'* ]]; then
+    die "Multiple System volumes found; select the intended volume manually with diskutil/bless."
 fi
 if [ -z "$SYSTEM_ID" ]; then
     err "Could not find the system volume (APFS role 'System')."
@@ -77,6 +77,11 @@ if [ -z "$SYSTEM_ID" ]; then
     diskutil list 2>&1 | sed 's/^/  /'
     exit 1
 fi
+# Refuse to unmount or bless the live root, without guessing Recovery file layout.
+ROOT_INFO=$(diskutil info -plist /) || die "Cannot identify the current root volume."
+ROOT_ID=$(printf '%s\n' "$ROOT_INFO" | plutil -extract DeviceIdentifier raw -o - -) || die "Cannot identify the current root device."
+if [[ $ROOT_ID =~ ^disk[0-9]+s[0-9]+s[0-9]+$ ]]; then ROOT_ID="${ROOT_ID%s*}"; fi
+[ "$ROOT_ID" != "$SYSTEM_ID" ] || die "Target is the live root volume. Boot to Recovery before restoring."
 SYSTEM_DEV="/dev/$SYSTEM_ID"
 
 # Container: disk3s1 → disk3
@@ -87,9 +92,7 @@ log "  APFS container: $CONTAINER"
 
 # Find Preboot volume in the same container
 PREBOOT_DEV=$(diskutil list "$CONTAINER" 2>/dev/null | awk '/Preboot/{print "/dev/"$NF; exit}')
-if [ -z "$PREBOOT_DEV" ]; then
-    PREBOOT_DEV=$(diskutil list 2>/dev/null | awk '/Preboot/{print "/dev/"$NF; exit}')
-fi
+[ -n "$PREBOOT_DEV" ] || die "No Preboot volume in the selected System container; refusing cross-container fallback."
 log "  Preboot volume: ${PREBOOT_DEV:-(not found)}"
 
 PREBOOT_MOUNT="/System/Volumes/Preboot"
@@ -133,47 +136,8 @@ while IFS= read -r line; do
 done <<< "$SNAP_LIST"
 
 # ── Load snapshot metadata (written by debloat.sh) ───────────────────────────
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Read optional metadata only; Recovery must not need to write beside the script.
 SNAP_META="$SCRIPT_DIR/snapshot-metadata.tsv"
-
-# _meta_lookup UUID field_num → returns the field (1=uuid 2=date 3=type 4=features 5=macos_version)
-
-# ── Seed metadata TSV from live diskutil data (fallback for pre-existing snaps) ─
-# For every snapshot visible to diskutil that is not yet in the TSV, adds a
-# best-effort row derived from the snapshot name so restore.sh always has
-# something to display. Rows written by debloat.sh (with real timestamps and
-# feature lists) are never overwritten — the grep guard makes this idempotent.
-_seed_snap_meta() {
-    # Create file with header if missing
-    if [ ! -f "$SNAP_META" ]; then
-        printf 'uuid\tdate\ttype\tfeatures\tmacos_version\n' > "$SNAP_META"
-    fi
-    local i uuid name _type _features
-    for i in "${!SNAP_UUIDS[@]}"; do
-        uuid="${SNAP_UUIDS[$i]}"
-        name="${SNAP_NAMES[$i]}"
-        [ -z "$uuid" ] && continue
-        # Skip if already recorded (debloat.sh wrote a real row)
-        grep -qF "$uuid" "$SNAP_META" 2>/dev/null && continue
-        # Derive type + features from snapshot name
-        if echo "$name" | grep -q "os\.update"; then
-            _type="os-update"
-            _features="(stock macOS — original install)"
-        elif echo "$name" | grep -q "debloat\.restore"; then
-            _type="restore"
-            _features="(pre-debloat state — metadata predates recording)"
-        elif echo "$name" | grep -q "bless"; then
-            _type="boot"
-            _features="(debloat boot snapshot — metadata predates recording)"
-        else
-            _type="unknown"
-            _features="${name:-(no name)}"
-        fi
-        printf '%s\t%s\t%s\t%s\t%s\n' \
-            "$uuid" "(unknown)" "$_type" "$_features" "(unknown)" >> "$SNAP_META"
-    done
-}
-[ ${#SNAP_UUIDS[@]} -gt 0 ] && _seed_snap_meta
 
 # _meta_lookup UUID field_num → returns the field value from the TSV
 _meta_lookup() {
@@ -257,7 +221,8 @@ if [ -z "$TARGET_UUID" ]; then
     fi
 fi
 
-[ -z "$TARGET_UUID" ] && die "No UUID provided."
+apfs_valid_uuid "$TARGET_UUID" || die "Invalid snapshot UUID: $TARGET_UUID"
+apfs_has_snapshot "$SNAP_LIST" "$TARGET_UUID" || die "Snapshot not confirmed on $SYSTEM_DEV; refusing to mount or bless."
 
 echo ""
 log "Target snapshot: $TARGET_UUID"
@@ -269,11 +234,11 @@ echo "  Step 1: Mount Preboot volume ($PREBOOT_DEV)"
 echo "------------------------------------------------------------"
 
 if [ -z "$PREBOOT_DEV" ]; then
-    warn "Preboot device not detected — skipping. bless may fail."
+    die "Preboot device not detected."
 else
-    mkdir -p "$PREBOOT_MOUNT" 2>/dev/null || true
+    mkdir -p "$PREBOOT_MOUNT" || die "Cannot create Preboot mount point."
 
-    if mount | awk '{print $3}' | grep -qF "$PREBOOT_MOUNT"; then
+    if mount | awk -v dev="$PREBOOT_DEV" -v mp="$PREBOOT_MOUNT" '$1==dev && $3==mp {found=1} END {exit !found}'; then
         ok "Preboot already mounted at $PREBOOT_MOUNT"
     else
         _PMOUNT_ERR=$(mount_apfs -o nobrowse "$PREBOOT_DEV" "$PREBOOT_MOUNT" 2>&1)
@@ -282,11 +247,10 @@ else
             ok "Preboot mounted at $PREBOOT_MOUNT"
         else
             # exit 16 = EBUSY = already mounted under a different path — check
-            if mount | grep -q "$PREBOOT_DEV"; then
+            if mount | awk -v dev="$PREBOOT_DEV" '$1==dev {found=1} END {exit !found}'; then
                 ok "Preboot ($PREBOOT_DEV) already mounted (different path)"
             else
-                warn "Could not mount Preboot: $_PMOUNT_ERR"
-                warn "bless may fail. Continuing..."
+                die "Could not mount Preboot: $_PMOUNT_ERR"
             fi
         fi
     fi
@@ -322,7 +286,7 @@ if [ -n "$EXISTING_AT" ]; then
     if echo "$_MOUNT_LINE" | grep -qE "read-only|sealed"; then
         log "System volume mounted read-only at $EXISTING_AT — remounting writable..."
         # Unmount the read-only mount
-        _UM_OUT=$(diskutil unmount "$SYSTEM_DEV" 2>&1) || true
+        _UM_OUT=$(diskutil unmount "$SYSTEM_DEV" 2>&1) || die "Could not unmount read-only System volume: $_UM_OUT"
         log "  Unmount: $_UM_OUT"
         sleep 1
         EXISTING_AT=""  # force remount below
@@ -334,7 +298,7 @@ fi
 
 # Mount writable if needed
 if [ -z "$MOUNT_POINT" ]; then
-    mkdir -p "$RW_MOUNT" 2>/dev/null || true
+    mkdir -p "$RW_MOUNT" || die "Cannot create System mount point."
 
     # Try mount_apfs first (gives writable mount at a predictable path)
     _MA_OUT=$(mount_apfs -o nobrowse "$SYSTEM_DEV" "$RW_MOUNT" 2>&1)
@@ -355,7 +319,7 @@ if [ -z "$MOUNT_POINT" ]; then
                 # Verify it's writable
                 _ML=$(mount | grep "^$SYSTEM_DEV ")
                 if echo "$_ML" | grep -qE "read-only|sealed"; then
-                    warn "diskutil mounted read-only at $MOUNT_POINT — bless may fail"
+                    die "System volume is still read-only at $MOUNT_POINT; not running bless."
                 else
                     ok "System volume mounted at $MOUNT_POINT"
                 fi
@@ -389,20 +353,10 @@ if [ -z "$SNAP_CHECK" ] || echo "$SNAP_CHECK" | grep -q "Error"; then
     _SL=$(diskutil list "$CONTAINER" 2>/dev/null | awk '/APFS Snapshot/{print $NF; exit}')
     [ -n "$_SL" ] && SNAP_CHECK=$(diskutil apfs listSnapshots "$_SL" 2>/dev/null || true)
 fi
-if echo "$SNAP_CHECK" | grep -q "$TARGET_UUID"; then
+if apfs_has_snapshot "$SNAP_CHECK" "$TARGET_UUID"; then
     ok "Snapshot confirmed on $SYSTEM_DEV"
 else
-    warn "UUID $TARGET_UUID not found in snapshot list."
-    echo ""
-    echo "  Available snapshots:"
-    echo "$SNAP_CHECK" | grep -E "^\+--|Name:" || echo "  (none found)"
-    echo ""
-    printf "  Continue anyway? [y/N]: "
-    read -r CONT < /dev/tty
-    case "$CONT" in
-        y|Y|yes|YES) log "Continuing..." ;;
-        *) die "Aborted." ;;
-    esac
+    die "Cannot confirm snapshot $TARGET_UUID on $SYSTEM_DEV; not running bless."
 fi
 
 # ── Step 4: bless ─────────────────────────────────────────────────────────────
@@ -416,7 +370,7 @@ echo ""
 
 # Run bless with stdout visible (so any auth prompts appear on the terminal).
 # stderr is captured to a temp file so error details are available on failure.
-_BLESS_TMP=$(mktemp)
+_BLESS_TMP=$(mktemp) || die "Cannot create private bless error log."
 bless --mount "$MOUNT_POINT" --setBoot --snapshot "$TARGET_UUID" 2>"$_BLESS_TMP"
 _BLESS_RET=$?
 _BLESS_ERR=$(cat "$_BLESS_TMP")
@@ -450,14 +404,14 @@ echo ""
 echo "  Next boot will use snapshot:"
 echo "  $TARGET_UUID"
 echo ""
-printf "  Reboot now? [Y/n]: "
-read -r DO_REBOOT < /dev/tty
+printf "  Reboot now? [y/N]: "
+read -r DO_REBOOT < /dev/tty || DO_REBOOT=n
 case "$DO_REBOOT" in
-    n|N|no|NO)
-        log "Reboot skipped. Run 'reboot' when ready."
-        ;;
-    *)
+    y|Y|yes|YES)
         log "Rebooting..."
         reboot
+        ;;
+    *)
+        log "Reboot skipped. Run 'reboot' when ready."
         ;;
 esac

@@ -29,12 +29,13 @@
 # ==============================================================================
 
 set -uo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin LC_ALL=C
 
 # ---------------------------------------------------------------------------
 # Paths & arguments
 # ---------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-LOG="$SCRIPT_DIR/uninstall-$(date +%Y%m%d-%H%M%S).log"
+LOG="(read-only; no log created)"
 
 DRY_RUN=false
 YES_ALL=false
@@ -42,19 +43,45 @@ LIST_ONLY=false
 CATEGORY_FILTER=""   # empty = show menu; "all" or "apps,pkgs,…" = skip menu
 SKIP_FILTER=""
 
+need_value() {
+    local opt="$1"; local n="$2"; local val="${3-}"
+    if [ "$n" -lt 2 ]; then
+        echo "Missing value for $opt" >&2; exit 2
+    fi
+    case "$val" in
+        "")        echo "Missing value for $opt: empty" >&2; exit 2 ;;
+        -*)        echo "Missing value for $opt: '$val' looks like an option" >&2; exit 2 ;;
+        ,*|*,)     echo "Invalid value for $opt: '$val' has a leading/trailing comma" >&2; exit 2 ;;
+        *,,*)      echo "Invalid value for $opt: '$val' has an empty element" >&2; exit 2 ;;
+    esac
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --dry-run)   DRY_RUN=true ;;
         --yes)       YES_ALL=true ;;
         --list)      LIST_ONLY=true ;;
-        --category)  CATEGORY_FILTER="$2"; shift ;;
-        --skip)      SKIP_FILTER="$2"; shift ;;
+        --category)  need_value "$1" "$#" "${2-}"; CATEGORY_FILTER="$2"; shift ;;
+        --skip)      need_value "$1" "$#" "${2-}"; SKIP_FILTER="$2"; shift ;;
         *) echo "Unknown option: $1"; exit 1 ;;
     esac
     shift
 done
+if [ -n "$CATEGORY_FILTER" ]; then
+    IFS=',' read -r -a categories <<< "$CATEGORY_FILTER"
+    for category in "${categories[@]}"; do
+        case "$category" in all|apps|pkgs|brew|pip|node|langs|system) ;; *) echo "Unknown category: $category" >&2; exit 2 ;; esac
+    done
+fi
 
-exec > >(tee -a "$LOG") 2>&1
+# Tee to a log file only on an actual apply run; dry-run and --list are
+# read-only and must not create or append to a log.
+if [ "$DRY_RUN" = false ] && [ "$LIST_ONLY" = false ]; then
+    [ "$EUID" -eq 0 ] || { echo "Apply requires root: sudo ./uninstall.sh" >&2; exit 1; }
+    umask 077
+    LOG=$(mktemp /var/log/machete-uninstall.XXXXXX) || exit 1
+    exec > >(tee -a "$LOG") 2>&1
+fi
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -74,27 +101,60 @@ REAL_USER="${SUDO_USER:-}"
 [ -z "$REAL_USER" ] && REAL_USER=$(stat -f "%Su" /dev/console 2>/dev/null || true)
 { [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; } && REAL_USER=$(logname 2>/dev/null || true)
 { [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; } && REAL_USER="$USER"
-REAL_HOME=$(eval echo "~$REAL_USER")
-REAL_UID=$(id -u "$REAL_USER" 2>/dev/null || echo "$(id -u)")
+REAL_UID=$(id -u "$REAL_USER" 2>/dev/null) || REAL_UID=""
+REAL_HOME=$(dscl . -read "/Users/$REAL_USER" NFSHomeDirectory 2>/dev/null) || REAL_HOME=""
+REAL_HOME="${REAL_HOME#NFSHomeDirectory: }"
+if [ -n "$REAL_HOME" ] && [ -d "$REAL_HOME" ]; then REAL_HOME=$(cd -P "$REAL_HOME" && pwd) || exit 1; fi
+
+# Fail closed — before any deletion — unless the resolved identity is a real,
+# non-system user with a plausible home directory. Any failure here aborts.
+_validate_real_user() {
+    case "$REAL_USER" in
+        ""|root|_mbsetupuser|loginwindow)
+            err "SAFETY: refusing unsafe user: '${REAL_USER}'"; exit 2 ;;
+    esac
+    if ! id -u "$REAL_USER" >/dev/null 2>&1; then
+        err "SAFETY: id -u failed for user: '$REAL_USER'"; exit 2
+    fi
+    if [ "$(id -u "$REAL_USER")" -eq 0 ]; then
+        err "SAFETY: refusing uid 0 user: '$REAL_USER'"; exit 2
+    fi
+    case "$REAL_HOME" in
+        /*) : ;;
+        *) err "SAFETY: home is not an absolute path: '$REAL_HOME'"; exit 2 ;;
+    esac
+    if [ ! -d "$REAL_HOME" ]; then
+        err "SAFETY: home is not an existing directory: '$REAL_HOME'"; exit 2
+    fi
+    case "$REAL_HOME" in
+        /|/Users|/var|/private/var|/var/root|/private/var/root)
+            err "SAFETY: refusing dangerous home: '$REAL_HOME'"; exit 2 ;;
+    esac
+}
+_validate_real_user
 
 # ---------------------------------------------------------------------------
 # SSV guard
 # ---------------------------------------------------------------------------
-_ssv_guard() {
-    case "$1" in /System/*|/System)
-        err "SAFETY: refusing SSV path: $1"; return 1 ;;
-    esac
-    return 0
-}
+# shellcheck source=uninstall-paths.sh
+source "$SCRIPT_DIR/uninstall-paths.sh" || exit 1
 
 # ---------------------------------------------------------------------------
 # Skip filter
 # ---------------------------------------------------------------------------
 _should_skip() {
-    [ -z "$SKIP_FILTER" ] && return 1
-    local skip_re
-    skip_re=$(echo "$SKIP_FILTER" | tr ',' '|')
-    echo "$1" | grep -qiE "($skip_re)"
+    [ -n "$SKIP_FILTER" ] || return 1
+    local skip
+    local -a skips
+    IFS=',' read -r -a skips <<< "$SKIP_FILTER"
+    for skip in "${skips[@]}"; do
+        printf '%s\n' "$1" | grep -iF -- "$skip" >/dev/null && return 0
+    done
+    return 1
+}
+
+run_target() {
+    if [ "$EUID" -eq 0 ]; then sudo -H -u "$REAL_USER" "$@"; else "$@"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -271,32 +331,7 @@ find_agents() {
 # ---------------------------------------------------------------------------
 # Removal primitives
 # ---------------------------------------------------------------------------
-_rm() {
-    local path="$1"
-    _ssv_guard "$path" || return 1
-    [ -e "$path" ] || [ -L "$path" ] || return 0
-    local size; size=$(du -sh "$path" 2>/dev/null | cut -f1 || echo "?")
-    if [ "$DRY_RUN" = true ]; then
-        printf "    [DRY]  rm -rf  %-55s  (%s)\n" "$path" "$size"
-        return 0
-    fi
-    rm -rf "$path" 2>/dev/null \
-        && ok "  rm -rf $path  ($size)" \
-        || warn "  Could not remove: $path"
-}
 
-_rm_agent() {
-    local domain_label="$1" plist_path="$2"
-    _ssv_guard "$plist_path" || return 1
-    if [ "$DRY_RUN" = true ]; then
-        printf "    [DRY]  launchctl disable  %s\n" "$domain_label"
-        printf "    [DRY]  rm                 %s\n" "$plist_path"
-        return 0
-    fi
-    launchctl disable "$domain_label" 2>/dev/null || true
-    launchctl bootout "$domain_label"  2>/dev/null || true
-    _rm "$plist_path"
-}
 
 _kill_bundle() {
     local bundle_path="$1"
@@ -312,62 +347,6 @@ _kill_bundle() {
     ok "  Terminated PID $pid"
 }
 
-_forget_receipt() {
-    local pkg_id="$1"
-    pkgutil --forget "$pkg_id" 2>/dev/null || true
-    if pkgutil --pkg-info "$pkg_id" &>/dev/null; then
-        local apple_receipts="/Library/Apple/System/Library/Receipts"
-        for f in "$apple_receipts/${pkg_id}.plist" "$apple_receipts/${pkg_id}.bom"; do
-            [ -f "$f" ] && rm -f "$f" 2>/dev/null || true
-        done
-        if pkgutil --pkg-info "$pkg_id" &>/dev/null; then
-            warn "  Receipt $pkg_id still present — SIP may need to be disabled"
-        else
-            ok "  Receipt removed from Apple receipt store"
-        fi
-    else
-        ok "  pkgutil --forget $pkg_id"
-    fi
-}
-
-_rm_pkg() {
-    local pkg_id="$1"
-    local SHARED="/Library|/Library/Developer|/usr|/usr/bin|/usr/sbin|/usr/lib|/usr/libexec|/usr/share|/usr/local|/private|/private/var|/etc|/var|/bin|/sbin|/Library/LaunchAgents|/Library/LaunchDaemons|/Library/Preferences|/Library/Application Support"
-
-    log "  Resolving install root for $pkg_id ..."
-
-    local install_root
-    install_root=$(pkgutil --files "$pkg_id" 2>/dev/null \
-        | awk -v shared="$SHARED" '
-        BEGIN { n = split(shared, s, "|") }
-        {
-            p = "/" $0
-            depth = gsub("/", "/", p)
-            if (depth < 3) next
-            skip = 0
-            for (i = 1; i <= n; i++) { if (p == s[i]) { skip = 1; break } }
-            if (skip) next
-            print p
-            exit
-        }')
-
-    if [ -z "$install_root" ]; then
-        warn "  Cannot determine safe install root for $pkg_id — attempting receipt removal only"
-        [ "$DRY_RUN" = false ] && _forget_receipt "$pkg_id"
-        return 0
-    fi
-
-    _ssv_guard "$install_root" || return 1
-
-    if [ "$DRY_RUN" = true ]; then
-        local sz; sz=$(du -sh "$install_root" 2>/dev/null | cut -f1 || echo "?")
-        printf "    [DRY]  pkgutil --forget  %s\n" "$pkg_id"
-        printf "    [DRY]  rm -rf  %-55s  (%s)\n" "$install_root" "$sz"
-        return 0
-    fi
-    _rm "$install_root"
-    _forget_receipt "$pkg_id"
-}
 
 # ---------------------------------------------------------------------------
 # Confirmation engine — y/n/a/q
@@ -459,7 +438,7 @@ discover_brew_formulas() {
         _should_skip "$f" && continue
         printf 'brew:%s|%s (brew formula)|%s|brew_formula|%s\n' \
             "$f" "$f" "$f" "$_BREW_PREFIX/opt/$f"
-    done < <("$_BREW" list --formula 2>/dev/null)
+    done < <(run_target "$_BREW" list --formula 2>/dev/null)
 }
 
 discover_brew_casks() {
@@ -470,7 +449,7 @@ discover_brew_casks() {
         _should_skip "$c" && continue
         printf 'cask:%s|%s (brew cask)|%s|brew_cask|%s\n' \
             "$c" "$c" "$c" "$_BREW_PREFIX/Caskroom/$c"
-    done < <("$_BREW" list --cask 2>/dev/null)
+    done < <(run_target "$_BREW" list --cask 2>/dev/null)
 }
 
 _PIP=""
@@ -492,10 +471,10 @@ discover_pip() {
         [ -z "$pkg" ] && continue
         case "$pkg" in Package|"---"*) continue ;; esac
         _should_skip "$pkg" && continue
-        site_dir=$("$_PIP" show "$pkg" 2>/dev/null | awk '/^Location:/{print $2}')
+        site_dir=$(run_target "$_PIP" show "$pkg" 2>/dev/null | awk '/^Location:/{sub(/^Location:[[:space:]]*/, ""); print}')
         printf 'pip:%s|%s %s (pip)|%s|pip|%s\n' \
             "$pkg" "$pkg" "$ver" "$pkg" "${site_dir:-unknown}"
-    done < <("$_PIP" list --user 2>/dev/null)
+    done < <(run_target "$_PIP" list --user 2>/dev/null)
 }
 
 _PIPX=$(command -v pipx 2>/dev/null || true)
@@ -509,7 +488,7 @@ discover_pipx() {
         printf 'pipx:%s|%s (pipx)|%s|pipx|%s\n' \
             "$app" "$app" "$app" \
             "${PIPX_HOME:-$REAL_HOME/.local/share/pipx}/venvs/$app"
-    done < <("$_PIPX" list --short 2>/dev/null | awk '{print $1}')
+    done < <(run_target "$_PIPX" list --short 2>/dev/null | awk '{print $1}')
 }
 
 _NPM=""
@@ -523,8 +502,8 @@ done
 discover_npm() {
     [ -z "$_NPM" ] && return 0
     local pkg ver npm_root
-    npm_root=$("$_NPM" root -g 2>/dev/null || true)
-    "$_NPM" list -g --depth=0 2>/dev/null | tail -n +2 | while IFS= read -r line; do
+    npm_root=$(run_target "$_NPM" root -g 2>/dev/null || true)
+    run_target "$_NPM" list -g --depth=0 2>/dev/null | tail -n +2 | while IFS= read -r line; do
         pkg=$(echo "$line" | sed 's/^[^a-zA-Z@]*//' | awk -F'@' '{print $1}' | tr -d ' ')
         ver=$(echo "$line" | awk -F'@' '{print $NF}' | tr -d ' ')
         [ -z "$pkg" ] || [ "$pkg" = "npm" ] && continue
@@ -621,19 +600,6 @@ discover_kexts() {
     done
 }
 
-discover_sysext() {
-    local line ext_id ext_name
-    while IFS= read -r line; do
-        ext_id=$(echo "$line" | grep -oE '[a-z][a-z0-9.]+\([0-9]' | sed 's/(.*//' || true)
-        ext_name=$(echo "$line" | awk '{print $NF}')
-        [ -z "$ext_id" ] && continue
-        case "$ext_id" in com.apple.*) continue ;; esac
-        _should_skip "$ext_id"   && continue
-        _should_skip "$ext_name" && continue
-        printf 'sysext:%s|%s (system extension)|%s|sysext|%s\n' \
-            "$ext_id" "$ext_name" "$ext_id" "$ext_id"
-    done < <(systemextensionsctl list 2>/dev/null)
-}
 
 discover_agents() {
     local plist label
@@ -839,9 +805,11 @@ fi
 REMOVED=0
 SKIPPED=0
 NUM=0
+FAILED=0
 
 for entry in "${WORK_ENTRIES[@]}"; do
     NUM=$((NUM + 1))
+    ITEM_FAILED=false
     DISPLAY=$(echo "$entry" | cut -d'|' -f2)
     ID=$(echo "$entry"      | cut -d'|' -f3)
     TYPE=$(echo "$entry"    | cut -d'|' -f4)
@@ -897,8 +865,8 @@ for entry in "${WORK_ENTRIES[@]}"; do
         if [ "$DRY_RUN" = true ]; then
             printf "    [DRY]  brew uninstall --formula %s\n" "$ID"
         else
-            sudo -u "$REAL_USER" "$_BREW" uninstall --formula "$ID" 2>&1 \
-                | while IFS= read -r l; do log "$l"; done
+            sudo -H -u "$REAL_USER" "$_BREW" uninstall --formula "$ID" 2>&1 \
+                | while IFS= read -r l; do log "$l"; done || uninstall_fail "Homebrew formula removal failed: $ID"
         fi
         ;;
 
@@ -907,8 +875,8 @@ for entry in "${WORK_ENTRIES[@]}"; do
         if [ "$DRY_RUN" = true ]; then
             printf "    [DRY]  brew uninstall --cask %s\n" "$ID"
         else
-            sudo -u "$REAL_USER" "$_BREW" uninstall --cask "$ID" 2>&1 \
-                | while IFS= read -r l; do log "$l"; done
+            sudo -H -u "$REAL_USER" "$_BREW" uninstall --cask "$ID" 2>&1 \
+                | while IFS= read -r l; do log "$l"; done || uninstall_fail "Homebrew cask removal failed: $ID"
         fi
         ;;
 
@@ -917,8 +885,8 @@ for entry in "${WORK_ENTRIES[@]}"; do
         if [ "$DRY_RUN" = true ]; then
             printf "    [DRY]  pip3 uninstall --yes %s\n" "$ID"
         else
-            sudo -u "$REAL_USER" "$_PIP" uninstall --yes "$ID" 2>&1 \
-                | while IFS= read -r l; do log "$l"; done
+            sudo -H -u "$REAL_USER" "$_PIP" uninstall --yes "$ID" 2>&1 \
+                | while IFS= read -r l; do log "$l"; done || uninstall_fail "pip removal failed: $ID"
         fi
         ;;
 
@@ -927,7 +895,7 @@ for entry in "${WORK_ENTRIES[@]}"; do
         if [ "$DRY_RUN" = true ]; then
             printf "    [DRY]  pipx uninstall %s\n" "$ID"
         else
-            "$_PIPX" uninstall "$ID" 2>&1 | while IFS= read -r l; do log "$l"; done
+            sudo -H -u "$REAL_USER" "$_PIPX" uninstall "$ID" 2>&1 | while IFS= read -r l; do log "$l"; done || uninstall_fail "pipx removal failed: $ID"
         fi
         ;;
 
@@ -936,7 +904,7 @@ for entry in "${WORK_ENTRIES[@]}"; do
         if [ "$DRY_RUN" = true ]; then
             printf "    [DRY]  npm uninstall -g %s\n" "$ID"
         else
-            "$_NPM" uninstall -g "$ID" 2>&1 | while IFS= read -r l; do log "$l"; done
+            sudo -H -u "$REAL_USER" "$_NPM" uninstall -g "$ID" 2>&1 | while IFS= read -r l; do log "$l"; done || uninstall_fail "npm removal failed: $ID"
         fi
         ;;
 
@@ -960,11 +928,11 @@ for entry in "${WORK_ENTRIES[@]}"; do
     sysext)
         confirm_item || { log "Skipped: $DISPLAY"; SKIPPED=$((SKIPPED+1)); continue; }
         if [ "$DRY_RUN" = true ]; then
-            printf "    [DRY]  systemextensionsctl uninstall %s\n" "$ID"
+            printf "    [DRY]  systemextensionsctl uninstall %s %s\n" "${DETAIL%%,*}" "$ID"
         else
-            systemextensionsctl uninstall "$ID" 2>/dev/null \
-                && ok "  Uninstalled system extension: $ID" \
-                || warn "  systemextensionsctl uninstall failed for $ID"
+            systemextensionsctl uninstall "${DETAIL%%,*}" "$ID" \
+                && ok "Uninstalled system extension: $ID" \
+                || uninstall_fail "systemextensionsctl uninstall failed for $ID"
         fi
         ;;
 
@@ -985,8 +953,13 @@ for entry in "${WORK_ENTRIES[@]}"; do
 
     esac
 
-    REMOVED=$((REMOVED + 1))
-    [ "$DRY_RUN" = false ] && ok "[$DISPLAY] Done"
+    if uninstall_item_failed; then
+        FAILED=$((FAILED + 1))
+        warn "[$DISPLAY] incomplete; see errors above"
+    else
+        REMOVED=$((REMOVED + 1))
+        [ "$DRY_RUN" = false ] && ok "[$DISPLAY] Done"
+    fi
 done
 
 # ---------------------------------------------------------------------------
@@ -998,9 +971,10 @@ log "Items discovered: $TOTAL  |  In category: $WORK_TOTAL"
 if [ "$DRY_RUN" = true ]; then
     log "DRY RUN — no changes made"
 else
-    log "Removed: $REMOVED  |  Skipped: $SKIPPED"
+    log "Removed: $REMOVED  |  Skipped: $SKIPPED  |  Failed: $FAILED"
     [ "$REMOVED" -gt 0 ] && echo "" && \
         echo "  Some changes require logout/login to fully take effect."
 fi
 log "Log: $LOG"
 echo ""
+[ "$FAILED" -eq 0 ]
