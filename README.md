@@ -29,16 +29,33 @@ and a memory/CPU/GPU benchmark suite.
 
 ## Components
 
+### Commands you run directly
+
 | Script | Purpose |
 |--------|---------|
-| `debloat.sh` | Main executor: removes SSV binaries, disables agents/daemons, cleans user data |
-| `manifest.yaml` | Declarative feature manifest: ~40 features with apps, frameworks, agents, daemons, plists, user containers |
-| `optimize.sh`, `memory-tuning.sh`, `quiet-tuning.sh` | 121 selectable items; 23-item minimal-desktop resource profile, opt-in GPU budget, read-only memory diagnostics |
-| `disable.sh` | 288 registry items: 192 default, 16 opt-in aggressive, 64 desktop extras and 16 indexing targets. Runtime labels/session domains, protected essentials, restore and strict verification |
-| `cleanup.sh` | Post-debloat cleanup: Spotlight, LaunchServices, CoreSpotlight, icon cache |
-| `restore.sh`, `apfs.sh` | Recovery restore and shared snapshot protection; refuses ambiguous volumes, live-root restore and unconfirmed UUIDs |
-| `uninstall.sh`, `uninstall-paths.sh` | Third-party software removal; canonical path guards and receipt-listed leaf deletion, never a guessed recursive package root |
-| `membench/` | Benchmark suite: memory bandwidth, CPU compute, cache hierarchy, GPU memory, storage, inter-core |
+| [`optimize.sh`](optimize.sh) | Preview and apply preferences and system settings. Includes the 23-item minimal desktop profile, memory reports, GPU budget and diagnostic controls. Start with `./optimize.sh --list`. |
+| [`disable.sh`](disable.sh) | Inspect, disable, verify or re-enable launchd jobs and related preferences. `--system-only` excludes per-user and desktop targets. |
+| [`debloat.sh`](debloat.sh) | Removes system binaries, disables services and cleans user data for features defined in [`manifest.yaml`](manifest.yaml). Modifies the Sealed System Volume (SSV). |
+| [`cleanup.sh`](cleanup.sh) | Refreshes Spotlight, LaunchServices, CoreSpotlight and icon caches after removal. Also runs during `debloat.sh` Phase G. |
+| [`snapshots.sh`](snapshots.sh) | Inspect System-volume APFS snapshots with `sudo ./snapshots.sh list`. Running without arguments opens an interactive **deletion** menu. Deleting snapshots can remove rollback options. |
+| [`restore.sh`](restore.sh) | Selects a System-volume snapshot for boot from [macOS Recovery](#recovery). Keep `apfs.sh` alongside it. Does not restore user data or preferences. |
+| [`uninstall.sh`](uninstall.sh) | Discovers and removes third-party apps, packages, development tools and services. Review `sudo ./uninstall.sh --list` first: your inference runtime may be among the targets. |
+| [`membench/code/build.sh`](membench/code/build.sh) | Compiles the native [benchmark suite](#membench) into `membench/code/build/`. |
+| [`membench/code/run.sh`](membench/code/run.sh) | Runs the compiled benchmarks. Select a test such as `--gpu-mem` or use `--sysinfo` for hardware information only. |
+| [`tests/*.sh`](tests/) | Isolated [regression tests](#verification). Run without sudo; these are not tuning commands. |
+
+### Helper scripts loaded by the commands
+
+**Do not run these directly.** They define functions that the parent scripts load.
+Keep them beside their parent scripts, including when copying files to another Mac.
+
+| Helper | Loaded by | What it does |
+|--------|-----------|--------------|
+| [`quiet-tuning.sh`](quiet-tuning.sh) | `optimize.sh` | Controls Tailspin performance sampling and unified-log persistence. Reads native status before and after changes. See [diagnostic controls](#diagnostic-controls). |
+| [`memory-tuning.sh`](memory-tuning.sh) | `optimize.sh` | Reports wired memory, compressor use, swap, pressure and process RSS via `--memory-report`. Calculates and checks the runtime GPU wired-memory ceiling for [`--llm-memory`](#llm-unified-memory-budget). |
+| [`preferences-backup.sh`](preferences-backup.sh) | `optimize.sh --backup` | Exports selected user preference domains as typed plists and generates a separate `restore.sh` inside the backup directory. That script restores whole preference domains, not APFS snapshots. |
+| [`apfs.sh`](apfs.sh) | `snapshots.sh`, `restore.sh` | Validates snapshot UUIDs and parses `diskutil` output. Identifies current and next-boot snapshots to protect them from deletion. |
+| [`uninstall-paths.sh`](uninstall-paths.sh) | `uninstall.sh` | Checks deletion paths, handles service unloading and limits package-file removal to receipt-listed files rather than recursively deleting an installation directory. |
 
 ---
 
@@ -460,17 +477,39 @@ Run `./optimize.sh --list` for the full annotated list. Groups:
 | Group | Items | Examples |
 |-------|-------|---------|
 | `input` | 6 | Key repeat fastest, press-and-hold off, Touch ID sudo, sudo timeout |
-| `trackpad` | 8 | Max speed, tap-to-click, tap-to-drag, natural scroll off |
+| `trackpad` | 9 | Max speed, tap-to-click, tap-to-drag, natural scroll off |
 | `spotlight` | 6 | Local app/file categories, external-volume indexing, suggestions preferences |
 | `animations` | 8 | Window/scroll/motion effects, reduced transparency, menu-bar blur preference |
 | `dock` | 12 | Auto-hide instant, no bounce, minimize into icon, hot corners off |
 | `finder` | 28 | Hidden files, path bar, list view, no iCloud, DS_Store cleanup |
 | `ui` | 20 | Night Shift 24/7, no widgets, disable login reopen, widget cleanup, ISO 8601 clock, black wallpaper |
-| `power` | 12 | AC/battery sleep timers, Power Nap off, clamshell mode, hibernate mode |
+| `power` | 13 | AC/battery sleep timers, Power Nap off, clamshell mode, hibernate mode |
 | `network` | 6 | Socket/TCP buffers, vnode cache, CPU/network sysctl file, DNS flush |
 | `memory` | 1 | Explicit-only runtime GPU wired ceiling; configurable headroom |
+| `diagnostics` | 2 | Tailspin sampling and unified-log persistence; included in `--minimal-desktop` |
 | `updates` | 3 | Apple SU off, AirDrop off, Handoff off |
 | `security` | 7 | ALF firewall, retained SSH state, enabled Gatekeeper, mDNS discovery, telemetry hosts |
+
+### Diagnostic controls
+
+`optimize.sh` loads `quiet-tuning.sh` for two independent settings:
+
+- `tailspin_disable` disables Tailspin performance sampling, reducing the diagnostic data available to investigate hangs.
+- `unified_log_persistence` requests `persist:off` to reduce unified-log writes to disk. It does not stop all logging or guarantee fewer writes from other services.
+
+Both are included in `--minimal-desktop` but excluded from an unfiltered
+`optimize.sh --yes`. To inspect them or keep diagnostics while tuning the desktop:
+
+```bash
+./optimize.sh --group diagnostics --dry-run
+./optimize.sh --minimal-desktop --skip diagnostics --dry-run
+```
+
+To change just one setting, run `sudo ./optimize.sh --item tailspin_disable` or
+`sudo ./optimize.sh --item unified_log_persistence` and choose `o` to apply or
+`d` to enable Tailspin or reset log persistence to its default, respectively.
+These actions do not recover the previous state. `--backup` does not cover them.
+Skipping this group does not exclude separate launchd jobs in `disable.sh`.
 
 ---
 
