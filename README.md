@@ -2,7 +2,7 @@
 
 Machete targets dedicated Apple Silicon inference hosts, not daily drivers.
 The goal is to leave more unified memory and compute time for the model by
-removing unnecessary background work. Start with [setting up a dedicated inference host](#dedicated-inference-host-over-ssh).
+removing unnecessary background work. Start with [downloading and running Machete over SSH](#download-and-run-over-ssh), then [choose an inference profile](#dedicated-inference-host-over-ssh).
 
 The launchd inventory
 was inspected on macOS 27.2.1; OS-private services and SSV modifications require
@@ -58,6 +58,59 @@ Keep them beside their parent scripts, including when copying files to another M
 | [`uninstall-paths.sh`](uninstall-paths.sh) | `uninstall.sh` | Checks deletion paths, handles service unloading and limits package-file removal to receipt-listed files rather than recursively deleting an installation directory. |
 
 ---
+
+## Download and run over SSH
+
+On the **inference Mac**, enable **System Settings → General → Sharing → Remote Login**.
+Allow only the accounts that need access. Use a trusted network or VPN, verify the
+host key on first connection, and keep a local recovery path. Applying changes
+requires an account with `sudo`; the previews below do not.
+
+From **your workstation**, replace `alex` and `inference-mac.local` with the Mac's
+account name and hostname or IP address:
+
+```bash
+ssh alex@inference-mac.local
+```
+
+Run the following **inside that SSH session**. Download the entire repository,
+not just `disable.sh` or `optimize.sh`: the scripts load adjacent helpers.
+
+```bash
+git clone https://github.com/rayone/machete.git "$HOME/machete" && cd "$HOME/machete"
+git rev-parse HEAD
+```
+
+**Without Git or Command Line Tools**, use this alternative on a fresh host.
+Copy the full 40-character commit ID you reviewed from [GitHub](https://github.com/rayone/machete/commits/main/)
+into `REV` first. This downloads an archive without installing developer tools.
+
+```bash
+REV='REPLACE_WITH_REVIEWED_COMMIT_ID'
+mkdir -m 700 "$HOME/machete" && cd "$HOME/machete" &&
+  curl -fL "https://codeload.github.com/rayone/machete/tar.gz/$REV" -o source.tar.gz &&
+  tar -xzf source.tar.gz --strip-components=1 && rm source.tar.gz
+```
+
+Stop if the download or extraction fails. Review the code and revision before
+using `sudo`. Do not pipe a remote download into a privileged shell.
+
+```bash
+# On the inference Mac: inspect memory and preview the system-only plan
+cd "$HOME/machete" && ./optimize.sh --memory-report
+./disable.sh --minimal-desktop --system-only --dry-run
+```
+
+For a one-off preview from **your workstation** after installation:
+
+```bash
+ssh alex@inference-mac.local 'cd "$HOME/machete" && ./disable.sh --minimal-desktop --system-only --dry-run'
+```
+
+Choose a workflow below before applying anything. For interactive prompts or
+`sudo`, use an interactive SSH session and `cd "$HOME/machete"` again after
+reconnecting. The full desktop profile requires a graphical login on the Mac;
+SSH alone does not create one.
 
 ## Dedicated inference host over SSH
 
@@ -408,7 +461,7 @@ sudo ./disable.sh --yes --restore
 sudo ./disable.sh --yes --restore --group siri
 ```
 
-`--verify` exits 1 for enabled services, disabled-but-running processes,
+`--verify` exits 1 for enabled services, disabled jobs still loaded (even idle),
 unqueryable state, or preference mismatches. SIP-denied `bootout` is incomplete,
 not a successful stop: reboot and verify again. Absent and protected items are
 reported separately, not counted as successfully disabled. Reuse the same
