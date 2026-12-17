@@ -2,7 +2,7 @@
 
 Machete targets dedicated Apple Silicon inference hosts, not daily drivers.
 The goal is to leave more unified memory and compute time for the model by
-removing unnecessary background work. Start with the [SSH-only workflow](#dedicated-inference-host-over-ssh).
+removing unnecessary background work. Start with [setting up a dedicated inference host](#dedicated-inference-host-over-ssh).
 
 The launchd inventory
 was inspected on macOS 27.2.1; OS-private services and SSV modifications require
@@ -50,6 +50,31 @@ removing app files from disk does not by itself free resident memory. Confirm
 Metal acceleration, model access and restart behavior before changing services.
 FileVault may require local unlock after a reboot. Keep a separate backup.
 
+**For the broadest service reduction, configure the full profile while logged
+into the desktop, then run inference over SSH after logging out.** `--system-only`
+is a narrower option for hosts without a desktop session, not a more aggressive
+profile. Connecting over SSH does not end an existing desktop session.
+
+| launchd domain | What runs there | Full `--minimal-desktop` | With `--system-only` |
+|---|---|---|---|
+| `system` | Machine-wide daemons, such as Spotlight indexing | Included | Included |
+| `user/<uid>` | Per-user background jobs that can run without a desktop | Included | Excluded |
+| `gui/<uid>` | Desktop agents, such as widgets and wallpaper | Included | Excluded |
+
+### Recommended: configure once, then run logged out
+
+1. Over SSH with the desktop logged out, capture a baseline with `./optimize.sh --memory-report` and benchmark your model.
+2. Log into the desktop as the inference user. Follow the [full profile instructions](#aggressive-minimal-desktop-for-scientific-work): preview both plans, apply preferences first, then disable services **without `--system-only`**.
+3. Review failures and reboot manually. Log back into the same desktop account and run `./disable.sh --minimal-desktop --verify` with the same `--skip` exceptions. Recheck SSH access before logging out.
+4. **Log out of macOS**, rather than locking the screen or disconnecting Screen Sharing. Reconnect over SSH, start inference and repeat the baseline measurements.
+
+### Alternative: configure without a desktop session
+
+Without a graphical login, `gui/<uid>` may not exist. Use `--system-only` to
+avoid targeting unavailable desktop agents. It also excludes per-user background
+jobs even when their domain is available. You do not need to run this as a second
+apply after the full profile.
+
 ```bash
 # Baseline, then inspect the installed system targets (no sudo)
 ./optimize.sh --memory-report
@@ -64,14 +89,17 @@ sudo ./disable.sh --minimal-desktop --system-only --yes
 ./optimize.sh --memory-report
 ```
 
-`--system-only` restricts **both** apply and verification to installed launch
-daemons and system preferences. It does not log anyone out, enable SSH, stop
-WindowServer, or change GUI/user overrides. Background user jobs can still run.
-The aggressive selection includes indexing, software updates, backup and Apple
-model services. Use `--skip` consistently for required features. For a host that
-also runs GUI sessions, see the [full profile](#aggressive-minimal-desktop-for-scientific-work).
+`disable.sh --system-only` limits listing, preview, apply, verification and restore
+to installed launch daemons and system preferences. **A passing system-only check
+does not verify the full profile.** The flag does not enable SSH, log anyone out,
+prevent future graphical logins, stop WindowServer or disable loginwindow.
+
+### Verification and measurement
+
+Both workflows target indexing, software updates, backup and Apple model services.
+Use `--skip` consistently for required features.
 A disabled job still registered with launchd is reported as drift even without a
-PID (`disabled+loaded`): it could activate later. To reset this selection use
+PID (`disabled+loaded`): it could activate later. To reset only the system selection use
 `sudo ./disable.sh --minimal-desktop --system-only --yes --restore` with the same
 exceptions. This enables jobs and deletes preference keys, not a prior-state restore.
 
