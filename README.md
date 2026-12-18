@@ -2,11 +2,100 @@
 
 Machete targets dedicated Apple Silicon inference hosts, not daily drivers.
 The goal is to leave more unified memory and compute time for the model by
-removing unnecessary background work. Start with [downloading and running Machete over SSH](#download-and-run-over-ssh), then [choose an inference profile](#dedicated-inference-host-over-ssh).
+removing unnecessary background work. **New here? Start with the [step-by-step guide](#step-by-step-guide).**
 
-The launchd inventory
-was inspected on macOS 27.2.1; OS-private services and SSV modifications require
-fresh validation on every target build.
+## Step-by-step guide
+
+Use this if the Mac's main job is running AI models. You can control it from
+another computer over your network. You do **not** need to delete Mac apps,
+turn off Apple's security protections, or run every script in this repository.
+
+**Before starting:** Back up the Mac, make sure you can get to it in person,
+and check that your AI software runs while the Mac is logged out. A locked
+screen is not the same as logging out. If your AI app closes when you log out,
+stop here and set it up for remote use first. Do not use these profiles on a
+work- or school-managed Mac.
+
+### 1. Connect and download
+
+Open Terminal on your other computer. Follow [Download and run over SSH](#download-and-run-over-ssh)
+to connect to the Mac and download Machete. SSH means a remote Terminal window.
+Once connected, commands run on the **AI Mac**, not your other computer.
+If you already installed this version, just type `cd ~/machete` after connecting.
+
+### 2. Save your starting numbers and preview the changes
+
+Copy one line at a time and press Return. Do this when the Mac has settled down
+and before loading a model. Neither command changes system settings.
+
+```bash
+./machete.sh --baseline
+./machete.sh --inference-appliance --dry-run
+```
+
+The first command saves measurements. The second shows what would stop. Read the
+plain-language descriptions on the right. **If you are unsure, stop here.**
+
+| Choose one | What you give up |
+|---|---|
+| `--headless` | Lighter changes, including some diagnostic reporting, advance loading of apps and game features. Keeps Spotlight, printing and Time Machine out of the plan. |
+| `--inference-appliance` | Broader changes. Also targets Spotlight search, **Time Machine backups**, printing, media controls, content caching, Apple account and model services. Some AI apps that use Apple's Core ML may stop working. |
+
+To try the lighter option, replace `--inference-appliance` with `--headless` in
+**all three** commands for preview, apply and verification. To keep Time Machine
+with the broader option, add `--skip backupd,backupd-helper` to all three instead.
+Neither profile changes Wi-Fi, SSH, the GPU memory limit or desktop login settings.
+
+### 3. Apply only if you accept the trade-offs
+
+```bash
+sudo ./machete.sh --inference-appliance
+```
+
+Enter the Mac administrator password when asked. **No characters appear as you
+type.** Press Return. Check the list again. Type `APPLY` and press Return to
+proceed, or just press Return to cancel. Don't close the window while it runs.
+
+If you see errors, some changes may already have happened. Read the messages;
+do not run the command repeatedly. You can [undo the run](#5-undo-the-changes).
+A second application is blocked while a recovery list exists.
+
+### 4. Restart and check the result
+
+Restart the Mac yourself when you have local access. SSH disconnects during a
+restart. FileVault may require someone at the Mac to unlock it. Leave the desktop
+logged out. Reconnect using the same SSH account, wait for the Mac to settle,
+then run:
+
+```bash
+cd ~/machete
+./machete.sh --inference-appliance --verify
+./machete.sh --compare
+```
+
+**Verify** checks which selected services are actually off. If some are still
+loaded, macOS may have refused or reversed the change. Do not turn off security
+protections just to clear a warning. **Compare** shows your starting numbers,
+today's numbers and the difference. Lower background CPU use and less memory
+held by the system are encouraging, but the numbers fluctuate. Run your usual
+model and check speed and reliability before deciding to keep the changes.
+
+### 5. Undo the changes
+
+```bash
+cd ~/machete
+sudo ./machete.sh --restore
+```
+
+Check the list, type `RESTORE`, press Return and restart the Mac. This re-enables
+only the jobs recorded for the last `machete.sh` run, including any it tried to
+change before an error. Jobs already disabled at the start are left alone. It does
+not recreate an exact copy of the old settings, undo other scripts or recover
+missed backups. If restoration fails, the list is kept so you can retry.
+
+**You can stop here.** The rest of this README covers advanced options and
+separate tools. The launchd inventory was inspected on macOS 27.2.1; results
+vary by Mac and operating system version.
 
 Includes SSV removal experiments, preference tuning, launchd service controls,
 and a memory/CPU/GPU benchmark suite.
@@ -33,6 +122,7 @@ and a memory/CPU/GPU benchmark suite.
 
 | Script | Purpose |
 |--------|---------|
+| [`machete.sh`](machete.sh) | Start here. Measure, preview, apply, verify and undo the dedicated server profiles. Run `./machete.sh --help` for commands. |
 | [`optimize.sh`](optimize.sh) | Preview and apply preferences and system settings. Includes the 23-item minimal desktop profile, memory reports, GPU budget and diagnostic controls. Start with `./optimize.sh --list`. |
 | [`disable.sh`](disable.sh) | Inspect, disable, verify or re-enable launchd jobs and related preferences. `--system-only` excludes per-user and desktop targets. |
 | [`debloat.sh`](debloat.sh) | Removes system binaries, disables services and cleans user data for features defined in [`manifest.yaml`](manifest.yaml). Modifies the Sealed System Volume (SSV). |
@@ -51,8 +141,9 @@ Keep them beside their parent scripts, including when copying files to another M
 
 | Helper | Loaded by | What it does |
 |--------|-----------|--------------|
+| [`appliance-report.sh`](appliance-report.sh) | `machete.sh` | Reads running jobs and startup files, measures memory and background activity, saves a baseline and compares later samples. Optional local llama.cpp speed test. |
 | [`quiet-tuning.sh`](quiet-tuning.sh) | `optimize.sh` | Controls Tailspin performance sampling and unified-log persistence. Reads native status before and after changes. See [diagnostic controls](#diagnostic-controls). |
-| [`memory-tuning.sh`](memory-tuning.sh) | `optimize.sh` | Reports wired memory, compressor use, swap, pressure and process RSS via `--memory-report`. Calculates and checks the runtime GPU wired-memory ceiling for [`--llm-memory`](#llm-unified-memory-budget). |
+| [`memory-tuning.sh`](memory-tuning.sh) | `optimize.sh`, `machete.sh` | Reports wired memory, compressor use, swap, pressure and process RSS via `--memory-report`. Calculates and checks the runtime GPU wired-memory ceiling for [`--llm-memory`](#llm-unified-memory-budget). |
 | [`preferences-backup.sh`](preferences-backup.sh) | `optimize.sh --backup` | Exports selected user preference domains as typed plists and generates a separate `restore.sh` inside the backup directory. That script restores whole preference domains, not APFS snapshots. |
 | [`apfs.sh`](apfs.sh) | `snapshots.sh`, `restore.sh` | Validates snapshot UUIDs and parses `diskutil` output. Identifies current and next-boot snapshots to protect them from deletion. |
 | [`uninstall-paths.sh`](uninstall-paths.sh) | `uninstall.sh` | Checks deletion paths, handles service unloading and limits package-file removal to receipt-listed files rather than recursively deleting an installation directory. |
@@ -61,58 +152,104 @@ Keep them beside their parent scripts, including when copying files to another M
 
 ## Download and run over SSH
 
-On the **inference Mac**, enable **System Settings → General → Sharing → Remote Login**.
-Allow only the accounts that need access. Use a trusted network or VPN, verify the
-host key on first connection, and keep a local recovery path. Applying changes
-requires an account with `sudo`; the previews below do not.
+On the **AI Mac**, open **System Settings → General → Sharing**. Turn on **Remote Login**.
+Click the information button next to it, allow only your account, and note the
+`ssh` command shown there. Use a trusted network or VPN. You need a Mac administrator
+account to apply changes, but not to preview them.
 
-From **your workstation**, replace `alex` and `inference-mac.local` with the Mac's
-account name and hostname or IP address:
+On **your other computer**, open Terminal (on a Mac, press Command-Space and
+type `Terminal`). Enter the command you noted. This is an example; replace `alex`
+and `inference-mac.local` with the details from Remote Login:
 
 ```bash
 ssh alex@inference-mac.local
 ```
 
-Run the following **inside that SSH session**. Download the entire repository,
-not just `disable.sh` or `optimize.sh`: the scripts load adjacent helpers.
+Verify the Mac's identity on first connection, then enter your Mac password.
+Once connected, choose **one** download method. Paste the commands into the
+same window. Always download the whole project; the scripts need each other.
+
+**First installation, no extra tools needed:** This downloads the current version.
+For a specific reviewed version, replace `refs/heads/main` with its full
+[commit ID](https://github.com/rayone/machete/commits/main/).
+
+```bash
+mkdir -m 700 "$HOME/machete" && cd "$HOME/machete" &&
+  curl -fL https://codeload.github.com/rayone/machete/tar.gz/refs/heads/main -o source.tar.gz &&
+  tar -xzf source.tar.gz --strip-components=1 && rm source.tar.gz
+```
+
+**Alternative if Git is installed:**
 
 ```bash
 git clone https://github.com/rayone/machete.git "$HOME/machete" && cd "$HOME/machete"
 git rev-parse HEAD
 ```
 
-**Without Git or Command Line Tools**, use this alternative on a fresh host.
-Copy the full 40-character commit ID you reviewed from [GitHub](https://github.com/rayone/machete/commits/main/)
-into `REV` first. This downloads an archive without installing developer tools.
-
-```bash
-REV='REPLACE_WITH_REVIEWED_COMMIT_ID'
-mkdir -m 700 "$HOME/machete" && cd "$HOME/machete" &&
-  curl -fL "https://codeload.github.com/rayone/machete/tar.gz/$REV" -o source.tar.gz &&
-  tar -xzf source.tar.gz --strip-components=1 && rm source.tar.gz
-```
+If the `machete` folder already exists, don't delete it. For an existing Git
+checkout, `cd ~/machete && git pull --ff-only` downloads the latest changes.
+For an older archive installation, keep the old folder and download into a new
+folder instead, substituting its name throughout the instructions.
 
 Stop if the download or extraction fails. Review the code and revision before
 using `sudo`. Do not pipe a remote download into a privileged shell.
 
 ```bash
-# On the inference Mac: inspect memory and preview the system-only plan
-cd "$HOME/machete" && ./optimize.sh --memory-report
-./disable.sh --minimal-desktop --system-only --dry-run
+# On the inference Mac: check the installation
+cd "$HOME/machete" && ./machete.sh --help
 ```
 
-For a one-off preview from **your workstation** after installation:
+Stay connected and [return to step 2](#2-save-your-starting-numbers-and-preview-the-changes).
+
+Optional: for a one-off preview from **your workstation** after installation:
 
 ```bash
-ssh alex@inference-mac.local 'cd "$HOME/machete" && ./disable.sh --minimal-desktop --system-only --dry-run'
+ssh alex@inference-mac.local 'cd "$HOME/machete" && ./machete.sh --inference-appliance --dry-run'
 ```
 
-Choose a workflow below before applying anything. For interactive prompts or
-`sudo`, use an interactive SSH session and `cd "$HOME/machete"` again after
-reconnecting. The full desktop profile requires a graphical login on the Mac;
-SSH alone does not create one.
+For interactive prompts or `sudo`, use an interactive SSH session and
+`cd "$HOME/machete"` again after reconnecting.
+
+## Optional appliance checks
+
+- `./machete.sh --audit` lists memory use, running launchd jobs and locally installed startup files. It does not stop anything. A listed startup file is not proof that it is running. Review other login items under **System Settings → General → Login Items & Extensions**.
+- To avoid starting the desktop on restart, turn off automatic login in **System Settings → Users & Groups** if available. Machete never forces a logout or removes WindowServer.
+- `--ethernet-only` is a **check**, not a switch. Connect a wired network and turn off Wi-Fi locally first. Add this flag to preview, apply and verify to require a detected Ethernet default route and Wi-Fi off. It refuses unrecognized adapters or routes rather than disconnecting SSH.
+- `--skip` accepts comma-separated registry groups or labels, for example `--skip printing,caching,entertainment`. Keep the same options for preview, apply and verification. `--verify` alone checks the standard appliance selection, not a saved custom selection.
+- `--pause LABEL` optionally includes **one** locally installed system daemon in the plan. It must match a root-owned, non-group/world-writable `/Library/LaunchDaemons/LABEL.plist` and its internal label. Do not use this for remote access, security, networking, drivers or your inference engine. Leave it out if unsure. Nothing is automatically removed, and user login items are not changed.
+
+Both profiles use `disable.sh`'s system daemon inventory, protection rules and
+launchd override machinery, not its user preference actions. They exclude the
+updates and management groups. The appliance adds printing, content caching and
+entertainment targets. The tool installs no monitor. Root-only logs, disk override
+backups and the recovery list are in `/var/db/machete-appliance/`. macOS owns
+these override databases and can rewrite them. A successful write is **not** proof
+of persistence. Do not mix these profiles with manual service changes before restoring.
+
+### Optional model speed test
+
+If you already use a **llama.cpp server** at `127.0.0.1:8080`, run the first
+command before tuning and the second after rebooting and restarting the same
+server with the same model and settings. Skip this test for other engines.
+
+```bash
+./machete.sh --baseline --benchmark
+./machete.sh --compare --benchmark
+```
+
+This sends a fixed prompt to the local `/completion` endpoint, requests 128 tokens
+and reads the server's prompt and generation rates. Higher tokens per second is
+better. No models are installed. Ordinary and benchmark measurements are saved
+separately in `~/.machete/`. Repeating `--baseline` replaces that starting sample.
+The short activity sample counts idle wakeups for processes seen in both readings
+and disk writes across available block devices. It is not a sustained benchmark.
+Wired, compressed and anonymous memory figures should not be added together.
 
 ## Dedicated inference host over SSH
+
+**Advanced alternative, not another required step.** The following instructions
+use `optimize.sh` and `disable.sh` directly, not the beginner profiles or their
+recovery list. Use this path if you also want to change desktop and user services.
 
 First test SSH, recovery access and your actual inference engine with the desktop
 **logged out**, not just locked. A GUI login starts per-user apps and agents;
@@ -131,7 +268,7 @@ profile. Connecting over SSH does not end an existing desktop session.
 | `user/<uid>` | Per-user background jobs that can run without a desktop | Included | Excluded |
 | `gui/<uid>` | Desktop agents, such as widgets and wallpaper | Included | Excluded |
 
-### Recommended: configure once, then run logged out
+### Full desktop profile: configure once, then run logged out
 
 1. Over SSH with the desktop logged out, capture a baseline with `./optimize.sh --memory-report` and benchmark your model.
 2. Log into the desktop as the inference user. Follow the [full profile instructions](#aggressive-minimal-desktop-for-scientific-work): preview both plans, apply preferences first, then disable services **without `--system-only`**.
